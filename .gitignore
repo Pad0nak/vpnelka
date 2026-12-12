@@ -1,0 +1,4 @@
+vpnelka
+vpnelka.db
+*.db-shm
+*.db-wal
