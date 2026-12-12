@@ -1,0 +1,71 @@
+package store
+
+import (
+	"database/sql"
+	"errors"
+)
+
+// ErrNotFound — запись не найдена.
+var ErrNotFound = errors.New("not found")
+
+// Node — VPN-нода с Xray-core и открытым gRPC API.
+type Node struct {
+	ID      int64
+	Name    string
+	APIAddr string // host:port gRPC API Xray
+	Remark  string
+}
+
+type NodeRepo struct{ db *sql.DB }
+
+func NewNodeRepo(db *sql.DB) *NodeRepo { return &NodeRepo{db: db} }
+
+func (r *NodeRepo) Create(n *Node) (int64, error) {
+	res, err := r.db.Exec(`INSERT INTO nodes(name, api_addr, remark) VALUES (?,?,?)`,
+		n.Name, n.APIAddr, n.Remark)
+	if err != nil {
+		return 0, err
+	}
+	return res.LastInsertId()
+}
+
+func (r *NodeRepo) List() ([]Node, error) {
+	rows, err := r.db.Query(`SELECT id, name, api_addr, remark FROM nodes ORDER BY id`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []Node
+	for rows.Next() {
+		var n Node
+		if err := rows.Scan(&n.ID, &n.Name, &n.APIAddr, &n.Remark); err != nil {
+			return nil, err
+		}
+		out = append(out, n)
+	}
+	return out, rows.Err()
+}
+
+func (r *NodeRepo) Get(id int64) (*Node, error) {
+	var n Node
+	err := r.db.QueryRow(`SELECT id, name, api_addr, remark FROM nodes WHERE id=?`, id).
+		Scan(&n.ID, &n.Name, &n.APIAddr, &n.Remark)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &n, nil
+}
+
+func (r *NodeRepo) Delete(id int64) error {
+	res, err := r.db.Exec(`DELETE FROM nodes WHERE id=?`, id)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
