@@ -3,6 +3,9 @@ BIN := vpnelka
 build:
 	go build -o $(BIN) ./cmd/vpnelka
 
+install: build
+	sudo ./install.sh
+
 run: build
 	./$(BIN)
 
@@ -15,4 +18,4 @@ tidy:
 clean:
 	rm -f $(BIN)
 
-.PHONY: build run test tidy clean
+.PHONY: build install run test tidy clean
