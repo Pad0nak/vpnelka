@@ -27,7 +27,7 @@ type fakeNode struct {
 	users map[string]string
 }
 
-func (f *fakeNode) AddVLESSUser(_ context.Context, tag, email, uuid string) error {
+func (f *fakeNode) AddVLESSUser(_ context.Context, tag, email, uuid, flow string) error {
 	f.users[email] = uuid
 	return nil
 }

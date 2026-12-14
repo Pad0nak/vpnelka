@@ -40,7 +40,9 @@ func NewClient(addr string) (*Client, error) {
 func (c *Client) Close() error { return c.conn.Close() }
 
 // AddVLESSUser добавляет VLESS-пользователя в инбаунд с указанным тегом.
-func (c *Client) AddVLESSUser(ctx context.Context, inboundTag, email, uuid string) error {
+// flow — транспортный flow инбаунда (напр. xtls-rprx-vision для reality+tcp);
+// пустая строка — без flow.
+func (c *Client) AddVLESSUser(ctx context.Context, inboundTag, email, uuid, flow string) error {
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 	alter := &command.AddUserOperation{
@@ -48,7 +50,8 @@ func (c *Client) AddVLESSUser(ctx context.Context, inboundTag, email, uuid strin
 			Level: 0,
 			Email: email,
 			Account: serial.ToTypedMessage(&vless.Account{
-				Id: uuid,
+				Id:   uuid,
+				Flow: flow,
 			}),
 		},
 	}

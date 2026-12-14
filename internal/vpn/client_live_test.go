@@ -68,15 +68,15 @@ func TestLiveAddRemoveUser(t *testing.T) {
 	ctx := context.Background()
 
 	// Add
-	if err := cl.AddVLESSUser(ctx, "vless-in", "test-user-1", "11111111-1111-4111-8111-111111111111"); err != nil {
+	if err := cl.AddVLESSUser(ctx, "vless-in", "test-user-1", "11111111-1111-4111-8111-111111111111", ""); err != nil {
 		t.Fatalf("add user: %v", err)
 	}
 	// повторное добавление того же email должно дать ошибку
-	if err := cl.AddVLESSUser(ctx, "vless-in", "test-user-1", "22222222-2222-4222-8222-222222222222"); err == nil {
+	if err := cl.AddVLESSUser(ctx, "vless-in", "test-user-1", "22222222-2222-4222-8222-222222222222", ""); err == nil {
 		t.Fatal("duplicate email: expected error")
 	}
 	// добавление в несуществующий инбаунд — ошибка
-	if err := cl.AddVLESSUser(ctx, "no-such-tag", "u2", "33333333-3333-4333-8333-333333333333"); err == nil {
+	if err := cl.AddVLESSUser(ctx, "no-such-tag", "u2", "33333333-3333-4333-8333-333333333333", ""); err == nil {
 		t.Fatal("unknown inbound: expected error")
 	}
 	// Remove

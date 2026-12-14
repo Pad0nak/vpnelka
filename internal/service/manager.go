@@ -22,7 +22,7 @@ type VpnManager struct {
 
 // NodeAPI — то, что менеджер ждёт от ноды (для тестов подменяется).
 type NodeAPI interface {
-	AddVLESSUser(ctx context.Context, inboundTag, email, uuid string) error
+	AddVLESSUser(ctx context.Context, inboundTag, email, uuid, flow string) error
 	RemoveVLESSUser(ctx context.Context, inboundTag, email string) error
 	UserTraffic(ctx context.Context, email string) (int64, error)
 	Close() error
@@ -246,7 +246,7 @@ func (m *VpnManager) pushUser(ctx context.Context, inb *store.Inbound, subID int
 		return err
 	}
 	defer c.Close()
-	err = c.AddVLESSUser(ctx, inb.Tag, userEmail(subID), uuid)
+	err = c.AddVLESSUser(ctx, inb.Tag, userEmail(subID), uuid, inb.Flow)
 	if err != nil && strings.Contains(err.Error(), "already exists") {
 		return nil
 	}

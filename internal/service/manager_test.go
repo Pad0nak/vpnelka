@@ -17,7 +17,7 @@ type fakeNode struct {
 	calls   int
 }
 
-func (f *fakeNode) AddVLESSUser(_ context.Context, tag, email, uuid string) error {
+func (f *fakeNode) AddVLESSUser(_ context.Context, tag, email, uuid, flow string) error {
 	f.calls++
 	if f.fail {
 		return errFake
@@ -282,3 +282,31 @@ func TestMoveToInboundSameIsNoop(t *testing.T) {
 		t.Fatal("no-op move must not push")
 	}
 }
+
+func TestPushCarriesInboundFlow(t *testing.T) {
+	m, _ := setupManager(t)
+	// фейковая нода запоминает flow инбаунда (reality+tcp без flow не работает)
+	var gotFlow string
+	m.SetDialer(func(string) (NodeAPI, error) { return &flowNode{flow: &gotFlow}, nil })
+	inb, err := m.inb.Get(1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	inb.Flow = "xtls-rprx-vision"
+	if err := m.pushUser(context.Background(), inb, 7, "uuid-7"); err != nil {
+		t.Fatal(err)
+	}
+	if gotFlow != "xtls-rprx-vision" {
+		t.Fatalf("flow=%q", gotFlow)
+	}
+}
+
+type flowNode struct{ flow *string }
+
+func (f *flowNode) AddVLESSUser(_ context.Context, _, _, _, flow string) error {
+	*f.flow = flow
+	return nil
+}
+func (f *flowNode) RemoveVLESSUser(context.Context, string, string) error { return nil }
+func (f *flowNode) UserTraffic(context.Context, string) (int64, error)    { return 0, nil }
+func (f *flowNode) Close() error                                          { return nil }

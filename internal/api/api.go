@@ -34,6 +34,7 @@ func (a *API) Register(mux *http.ServeMux) {
 	mux.Handle("GET /api/nodes", a.auth(a.listNodes))
 	mux.Handle("POST /api/nodes", a.auth(a.createNode))
 	mux.Handle("POST /api/inbounds", a.auth(a.createInbound))
+	mux.Handle("DELETE /api/inbounds/{id}", a.auth(a.deleteInbound))
 	mux.Handle("GET /api/subscriptions", a.auth(a.listSubs))
 	mux.Handle("PATCH /api/subscriptions/{id}/inbound", a.auth(a.moveSub))
 	mux.Handle("POST /api/traffic/collect", a.auth(a.collectTraffic))
@@ -149,6 +150,19 @@ func (a *API) createInbound(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusCreated, map[string]int64{"id": id})
+}
+
+func (a *API) deleteInbound(w http.ResponseWriter, r *http.Request) {
+	id, err := pathID(r)
+	if err != nil {
+		http.Error(w, "bad id", http.StatusBadRequest)
+		return
+	}
+	if err := a.db.Inbounds.Delete(id); err != nil {
+		writeErr(w, err)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
 }
 
 func (a *API) listSubs(w http.ResponseWriter, r *http.Request) {
