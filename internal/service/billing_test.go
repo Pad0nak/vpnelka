@@ -27,7 +27,7 @@ func setupBilling(t *testing.T) (*Billing, *VpnManager, *fakeNode) {
 		t.Fatalf("tariff: %v", err)
 	}
 
-	fn := &fakeNode{users: map[string]string{}}
+	fn := &fakeNode{users: map[string]string{}, traffic: map[string]int64{}}
 	m := NewVpnManager(db, testLogger())
 	m.dialer = func(string) (NodeAPI, error) { return fn, nil }
 	return NewBilling(db, m, testLogger()), m, fn

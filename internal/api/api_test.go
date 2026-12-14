@@ -30,7 +30,7 @@ func setupAPI(t *testing.T) *httptest.Server {
 	vpnMgr := service.NewVpnManager(db, testLogger())
 	bill := service.NewBilling(db, vpnMgr, testLogger())
 	mux := http.NewServeMux()
-	New(db, bill, "secret-tok").Register(mux)
+	New(db, bill, vpnMgr, "secret-tok").Register(mux)
 	srv := httptest.NewServer(mux)
 	t.Cleanup(srv.Close)
 	return srv

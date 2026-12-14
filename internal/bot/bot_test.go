@@ -37,6 +37,10 @@ func (f *fakeNode) RemoveVLESSUser(_ context.Context, tag, email string) error {
 	return nil
 }
 
+func (f *fakeNode) UserTraffic(_ context.Context, email string) (int64, error) {
+	return 0, nil
+}
+
 func (f *fakeNode) Close() error { return nil }
 
 type discardW struct{}

@@ -18,11 +18,12 @@ import (
 type API struct {
 	db       *store.DB
 	bill     *service.Billing
+	vpn      *service.VpnManager
 	adminTok string
 }
 
-func New(db *store.DB, bill *service.Billing, adminToken string) *API {
-	return &API{db: db, bill: bill, adminTok: adminToken}
+func New(db *store.DB, bill *service.Billing, vpn *service.VpnManager, adminToken string) *API {
+	return &API{db: db, bill: bill, vpn: vpn, adminTok: adminToken}
 }
 
 // Register вешает маршруты на mux.
@@ -34,6 +35,7 @@ func (a *API) Register(mux *http.ServeMux) {
 	mux.Handle("POST /api/nodes", a.auth(a.createNode))
 	mux.Handle("POST /api/inbounds", a.auth(a.createInbound))
 	mux.Handle("GET /api/subscriptions", a.auth(a.listSubs))
+	mux.Handle("POST /api/traffic/collect", a.auth(a.collectTraffic))
 	mux.Handle("POST /api/orders", a.auth(a.createOrder))
 	mux.Handle("POST /api/orders/{id}/confirm", a.auth(a.confirmOrder))
 	mux.Handle("GET /api/orders/{id}", a.auth(a.getOrder))
@@ -173,6 +175,19 @@ func (a *API) createOrder(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusCreated, map[string]int64{"id": id})
+}
+
+// collectTraffic — немедленный сбор трафика с нод (обычно по таймеру).
+func (a *API) collectTraffic(w http.ResponseWriter, r *http.Request) {
+	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
+	defer cancel()
+	n, err := a.vpn.CollectTraffic(ctx)
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	w.WriteHeader(http.StatusOK)
+	fmt.Fprintf(w, `{"collected":%d}`, n)
 }
 
 // confirmOrder — ручное подтверждение оплаты заказа админом

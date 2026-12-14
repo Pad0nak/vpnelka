@@ -30,7 +30,7 @@ func TestWebhookFullFlow(t *testing.T) {
 	}
 	userID, _ := db.Users.Create(&store.VpnUser{Note: "buyer"})
 
-	fn := &fakeNode{users: map[string]string{}}
+	fn := &fakeNode{users: map[string]string{}, traffic: map[string]int64{}}
 	vpnMgr := NewVpnManager(db, testLogger())
 	vpnMgr.dialer = func(string) (NodeAPI, error) { return fn, nil }
 	bill := NewBilling(db, vpnMgr, testLogger())

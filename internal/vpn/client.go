@@ -10,6 +10,7 @@ import (
 	"google.golang.org/grpc/credentials/insecure"
 
 	command "github.com/xtls/xray-core/app/proxyman/command"
+	statscmd "github.com/xtls/xray-core/app/stats/command"
 	"github.com/xtls/xray-core/common/protocol"
 	"github.com/xtls/xray-core/common/serial"
 	"github.com/xtls/xray-core/proxy/vless"
@@ -19,6 +20,7 @@ import (
 type Client struct {
 	conn    *grpc.ClientConn
 	handler command.HandlerServiceClient
+	stats   statscmd.StatsServiceClient
 }
 
 // NewClient подключается к Xray gRPC API (обычно dokodemo-door на 127.0.0.1:10085).
@@ -28,7 +30,11 @@ func NewClient(addr string) (*Client, error) {
 	if err != nil {
 		return nil, fmt.Errorf("grpc dial %s: %w", addr, err)
 	}
-	return &Client{conn: conn, handler: command.NewHandlerServiceClient(conn)}, nil
+	return &Client{
+		conn:    conn,
+		handler: command.NewHandlerServiceClient(conn),
+		stats:   statscmd.NewStatsServiceClient(conn),
+	}, nil
 }
 
 func (c *Client) Close() error { return c.conn.Close() }
@@ -69,4 +75,25 @@ func (c *Client) RemoveVLESSUser(ctx context.Context, inboundTag, email string) 
 		return fmt.Errorf("remove user %s: %w", email, err)
 	}
 	return nil
+}
+
+// UserTraffic возвращает суммарный uplink+downlink пользователя (байт) и сбрасывает счётчик.
+// Xray считает счётчики лениво: до первого трафика юзера счётчика нет — это не ошибка,
+// возвращается 0.
+func (c *Client) UserTraffic(ctx context.Context, email string) (int64, error) {
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	total := int64(0)
+	for _, name := range []string{
+		"user>>>" + email + ">>>traffic>>>uplink",
+		"user>>>" + email + ">>>traffic>>>downlink",
+	} {
+		resp, err := c.stats.GetStats(ctx, &statscmd.GetStatsRequest{Name: name, Reset_: true})
+		if err != nil {
+			// NotFound — счётчик ещё не создан (трафика не было); не ошибка.
+			continue
+		}
+		total += resp.Stat.Value
+	}
+	return total, nil
 }

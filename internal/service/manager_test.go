@@ -11,6 +11,7 @@ import (
 // fakeNode — управляемая фейковая нода для тестов менеджера.
 type fakeNode struct {
 	users   map[string]string // email -> uuid
+	traffic map[string]int64  // email -> накопленные байты (сбрасываются при чтении)
 	fail    bool
 	calls   int
 }
@@ -31,6 +32,16 @@ func (f *fakeNode) RemoveVLESSUser(_ context.Context, tag, email string) error {
 	}
 	delete(f.users, email)
 	return nil
+}
+
+func (f *fakeNode) UserTraffic(_ context.Context, email string) (int64, error) {
+	f.calls++
+	if f.fail {
+		return 0, errFake
+	}
+	n := f.traffic[email]
+	f.traffic[email] = 0 // reset-семантика Xray
+	return n, nil
 }
 
 func (f *fakeNode) Close() error { return nil }
@@ -64,7 +75,7 @@ func setupManager(t *testing.T) (*VpnManager, *fakeNode) {
 	}
 	_ = userID
 
-	fn := &fakeNode{users: map[string]string{}}
+	fn := &fakeNode{users: map[string]string{}, traffic: map[string]int64{}}
 	m := NewVpnManager(db, testLogger())
 	m.dialer = func(string) (NodeAPI, error) { return fn, nil }
 	return m, fn
@@ -145,3 +156,73 @@ func TestActivateNodeFailure(t *testing.T) {
 		t.Fatal("nothing should be pushed on failed node")
 	}
 }
+
+func TestCollectTrafficAndLimit(t *testing.T) {
+	m, fn := setupManager(t)
+	ctx := context.Background()
+
+	subID, err := m.Activate(ctx, 1, 1, 30, ptrInt64(1000))
+	if err != nil {
+		t.Fatal(err)
+	}
+	email := userEmail(subID)
+
+	// Юзер нагенерил 600 байт — сбор должен записать их в БД и сбросить счётчик ноды.
+	fn.traffic[email] = 600
+	n, err := m.CollectTraffic(ctx)
+	if err != nil || n != 1 {
+		t.Fatalf("collect: n=%d err=%v", n, err)
+	}
+	s, _ := m.subs.Get(subID)
+	if s.TrafficUsed != 600 {
+		t.Fatalf("traffic_used=%d, want 600", s.TrafficUsed)
+	}
+	if len(fn.traffic) != 0 && fn.traffic[email] != 0 {
+		t.Fatalf("node counter must be reset, have %d", fn.traffic[email])
+	}
+
+	// Ещё 500 байт: суммарно 1100 >= лимита 1000 → TrafficExceeded находит подписку.
+	fn.traffic[email] = 500
+	if _, err := m.CollectTraffic(ctx); err != nil {
+		t.Fatal(err)
+	}
+	over, err := m.TrafficExceeded(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(over) != 1 || over[0].ID != subID {
+		t.Fatalf("exceeded: %v", over)
+	}
+
+	// Стоп по лимиту: юзер снят с ноды, подписка неактивна.
+	if err := m.Stop(ctx, subID); err != nil {
+		t.Fatal(err)
+	}
+	if len(fn.users) != 0 {
+		t.Fatalf("user must be dropped, have %v", fn.users)
+	}
+	if s, _ = m.subs.Get(subID); s.Active {
+		t.Fatal("must be deactivated")
+	}
+}
+
+func TestCollectTrafficSkipsZeroAndErrors(t *testing.T) {
+	m, fn := setupManager(t)
+	ctx := context.Background()
+
+	if _, err := m.Activate(ctx, 1, 1, 30, nil); err != nil {
+		t.Fatal(err)
+	}
+	// Нет трафика — collect проходит, ничего не пишет.
+	n, err := m.CollectTraffic(ctx)
+	if err != nil || n != 1 {
+		t.Fatalf("collect zero-traffic: n=%d err=%v", n, err)
+	}
+	// Нода упала — collect не заваливается.
+	fn.fail = true
+	if _, err := m.CollectTraffic(ctx); err != nil {
+		t.Fatalf("collect with failed node: %v", err)
+	}
+}
+
+func ptrInt64(v int64) *int64 { return &v }

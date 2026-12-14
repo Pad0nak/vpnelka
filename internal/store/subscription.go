@@ -8,13 +8,14 @@ import (
 
 // Subscription — подписка клиента: UUID для VLESS, инбаунд, срок и лимиты.
 type Subscription struct {
-	ID           int64    `json:"id"`
-	VpnUserID    int64    `json:"vpn_user_id"`
-	InboundID    int64    `json:"inbound_id"`
-	UUID         string   `json:"uuid"`
-	Active       bool     `json:"active"`
+	ID           int64     `json:"id"`
+	VpnUserID    int64     `json:"vpn_user_id"`
+	InboundID    int64     `json:"inbound_id"`
+	UUID         string    `json:"uuid"`
+	Active       bool      `json:"active"`
 	ExpiresAt    time.Time `json:"expires_at"`
-	TrafficLimit *int64   `json:"traffic_limit_bytes"` // байт; nil = безлимит
+	TrafficLimit *int64    `json:"traffic_limit_bytes"` // байт; nil = безлимит
+	TrafficUsed  int64     `json:"traffic_used_bytes"`
 }
 
 type SubscriptionRepo struct{ db *sql.DB }
@@ -40,9 +41,9 @@ func (r *SubscriptionRepo) Get(id int64) (*Subscription, error) {
 	var active int
 	var expires string
 	var limit sql.NullInt64
-	err := r.db.QueryRow(`SELECT id, vpn_user_id, inbound_id, uuid, active, expires_at, traffic_limit_bytes
+	err := r.db.QueryRow(`SELECT id, vpn_user_id, inbound_id, uuid, active, expires_at, traffic_limit_bytes, traffic_used_bytes
 		FROM subscriptions WHERE id=?`, id).
-		Scan(&s.ID, &s.VpnUserID, &s.InboundID, &s.UUID, &active, &expires, &limit)
+		Scan(&s.ID, &s.VpnUserID, &s.InboundID, &s.UUID, &active, &expires, &limit, &s.TrafficUsed)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrNotFound
 	}
@@ -59,7 +60,7 @@ func (r *SubscriptionRepo) Get(id int64) (*Subscription, error) {
 
 // ListExpired возвращает активные подписки, срок которых уже вышел.
 func (r *SubscriptionRepo) ListExpired(now time.Time) ([]Subscription, error) {
-	rows, err := r.db.Query(`SELECT id, vpn_user_id, inbound_id, uuid, active, expires_at, traffic_limit_bytes
+	rows, err := r.db.Query(`SELECT id, vpn_user_id, inbound_id, uuid, active, expires_at, traffic_limit_bytes, traffic_used_bytes
 		FROM subscriptions WHERE active=1 AND expires_at <= ?`, now.UTC().Format(time.RFC3339))
 	if err != nil {
 		return nil, err
@@ -71,7 +72,7 @@ func (r *SubscriptionRepo) ListExpired(now time.Time) ([]Subscription, error) {
 		var active int
 		var expires string
 		var limit sql.NullInt64
-		if err := rows.Scan(&s.ID, &s.VpnUserID, &s.InboundID, &s.UUID, &active, &expires, &limit); err != nil {
+		if err := rows.Scan(&s.ID, &s.VpnUserID, &s.InboundID, &s.UUID, &active, &expires, &limit, &s.TrafficUsed); err != nil {
 			return nil, err
 		}
 		s.Active = active != 0
@@ -90,10 +91,10 @@ func (r *SubscriptionRepo) GetActiveByUserInbound(vpnUserID, inboundID int64) (*
 	var active int
 	var expires string
 	var limit sql.NullInt64
-	err := r.db.QueryRow(`SELECT id, vpn_user_id, inbound_id, uuid, active, expires_at, traffic_limit_bytes
+	err := r.db.QueryRow(`SELECT id, vpn_user_id, inbound_id, uuid, active, expires_at, traffic_limit_bytes, traffic_used_bytes
 		FROM subscriptions WHERE vpn_user_id=? AND inbound_id=? AND active=1 ORDER BY id LIMIT 1`,
 		vpnUserID, inboundID).
-		Scan(&s.ID, &s.VpnUserID, &s.InboundID, &s.UUID, &active, &expires, &limit)
+		Scan(&s.ID, &s.VpnUserID, &s.InboundID, &s.UUID, &active, &expires, &limit, &s.TrafficUsed)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrNotFound
 	}
@@ -110,7 +111,7 @@ func (r *SubscriptionRepo) GetActiveByUserInbound(vpnUserID, inboundID int64) (*
 
 // ListActive возвращает все активные подписки.
 func (r *SubscriptionRepo) ListActive() ([]Subscription, error) {
-	rows, err := r.db.Query(`SELECT id, vpn_user_id, inbound_id, uuid, active, expires_at, traffic_limit_bytes
+	rows, err := r.db.Query(`SELECT id, vpn_user_id, inbound_id, uuid, active, expires_at, traffic_limit_bytes, traffic_used_bytes
 		FROM subscriptions WHERE active=1 ORDER BY id`)
 	if err != nil {
 		return nil, err
@@ -122,7 +123,7 @@ func (r *SubscriptionRepo) ListActive() ([]Subscription, error) {
 		var active int
 		var expires string
 		var limit sql.NullInt64
-		if err := rows.Scan(&s.ID, &s.VpnUserID, &s.InboundID, &s.UUID, &active, &expires, &limit); err != nil {
+		if err := rows.Scan(&s.ID, &s.VpnUserID, &s.InboundID, &s.UUID, &active, &expires, &limit, &s.TrafficUsed); err != nil {
 			return nil, err
 		}
 		s.Active = active != 0
@@ -174,6 +175,12 @@ func b2i(b bool) int {
 		return 1
 	}
 	return 0
+}
+
+// AddTraffic прибавляет дельту к счётчику израсходованного трафика подписки.
+func (r *SubscriptionRepo) AddTraffic(id, deltaBytes int64) error {
+	_, err := r.db.Exec(`UPDATE subscriptions SET traffic_used_bytes = traffic_used_bytes + ? WHERE id=?`, deltaBytes, id)
+	return err
 }
 
 func nullableInt(v sql.NullInt64) *int64 {

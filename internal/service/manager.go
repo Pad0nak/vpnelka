@@ -23,6 +23,7 @@ type VpnManager struct {
 type NodeAPI interface {
 	AddVLESSUser(ctx context.Context, inboundTag, email, uuid string) error
 	RemoveVLESSUser(ctx context.Context, inboundTag, email string) error
+	UserTraffic(ctx context.Context, email string) (int64, error)
 	Close() error
 }
 
@@ -164,6 +165,21 @@ func (m *VpnManager) ExpiredStop(ctx context.Context) (int, error) {
 	return stopped, nil
 }
 
+// Stop деактивирует подписку и снимает юзера с ноды (лимит трафика, админ и т.п.).
+func (m *VpnManager) Stop(ctx context.Context, subID int64) error {
+	s, err := m.subs.Get(subID)
+	if err != nil {
+		return err
+	}
+	inb, err := m.inb.Get(s.InboundID)
+	if err == nil {
+		if err := m.dropUser(ctx, inb, subID); err != nil {
+			m.log.Warn("drop user failed", "sub", subID, "err", err)
+		}
+	}
+	return m.subs.Deactivate(subID)
+}
+
 // pushUser идентемпотентно добавляет юзера на ноду.
 // «User already exists» от Xray — успех (юзер уже раскатан).
 func (m *VpnManager) pushUser(ctx context.Context, inb *store.Inbound, subID int64, uuid string) error {
@@ -194,4 +210,67 @@ func (m *VpnManager) dropUser(ctx context.Context, inb *store.Inbound, subID int
 	}
 	defer c.Close()
 	return c.RemoveVLESSUser(ctx, inb.Tag, userEmail(subID))
+}
+
+// CollectTraffic собирает с нод трафик активных подписок (сбросом счётчиков Xray)
+// и накапливает его в БД. Возвращает число обработанных подписок.
+func (m *VpnManager) CollectTraffic(ctx context.Context) (int, error) {
+	subs, err := m.subs.ListActive()
+	if err != nil {
+		return 0, fmt.Errorf("list active subs: %w", err)
+	}
+	// Группируем по ноде, чтобы держать по одному соединению.
+	byNode := make(map[int64][]store.Subscription)
+	for _, s := range subs {
+		inb, err := m.inb.Get(s.InboundID)
+		if err != nil {
+			continue
+		}
+		byNode[inb.NodeID] = append(byNode[inb.NodeID], s)
+	}
+	handled := 0
+	for nodeID, list := range byNode {
+		node, err := m.nodes.Get(nodeID)
+		if err != nil {
+			continue
+		}
+		c, err := m.dialer(node.APIAddr)
+		if err != nil {
+			m.log.Warn("traffic: dial node", "node", node.Name, "err", err)
+			continue
+		}
+		for _, s := range list {
+			delta, err := c.UserTraffic(ctx, userEmail(s.ID))
+			if err != nil {
+				m.log.Warn("traffic: query", "sub", s.ID, "err", err)
+				continue
+			}
+			if delta == 0 {
+				handled++
+				continue
+			}
+			if err := m.subs.AddTraffic(s.ID, delta); err != nil {
+				m.log.Warn("traffic: save", "sub", s.ID, "err", err)
+				continue
+			}
+			handled++
+		}
+		c.Close()
+	}
+	return handled, nil
+}
+
+// TrafficExceeded — активные подписки, превысившие лимит (для автостопа).
+func (m *VpnManager) TrafficExceeded(ctx context.Context) ([]store.Subscription, error) {
+	subs, err := m.subs.ListActive()
+	if err != nil {
+		return nil, err
+	}
+	var out []store.Subscription
+	for _, s := range subs {
+		if s.TrafficLimit != nil && s.TrafficUsed >= *s.TrafficLimit {
+			out = append(out, s)
+		}
+	}
+	return out, nil
 }
