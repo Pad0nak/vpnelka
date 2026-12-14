@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"strings"
 	"time"
 
 	"github.com/pad0nak/vpnelka/internal/store"
@@ -164,6 +165,7 @@ func (m *VpnManager) ExpiredStop(ctx context.Context) (int, error) {
 }
 
 // pushUser идентемпотентно добавляет юзера на ноду.
+// «User already exists» от Xray — успех (юзер уже раскатан).
 func (m *VpnManager) pushUser(ctx context.Context, inb *store.Inbound, subID int64, uuid string) error {
 	node, err := m.nodes.Get(inb.NodeID)
 	if err != nil {
@@ -174,7 +176,11 @@ func (m *VpnManager) pushUser(ctx context.Context, inb *store.Inbound, subID int
 		return err
 	}
 	defer c.Close()
-	return c.AddVLESSUser(ctx, inb.Tag, userEmail(subID), uuid)
+	err = c.AddVLESSUser(ctx, inb.Tag, userEmail(subID), uuid)
+	if err != nil && strings.Contains(err.Error(), "already exists") {
+		return nil
+	}
+	return err
 }
 
 func (m *VpnManager) dropUser(ctx context.Context, inb *store.Inbound, subID int64) error {

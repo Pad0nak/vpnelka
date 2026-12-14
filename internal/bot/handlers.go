@@ -71,6 +71,13 @@ func (h *Handlers) handle(ctx context.Context, u Update) {
 	}
 }
 
+// SendMessageE — отправка с логированием ошибок (обёртка для устойчивости).
+func (h *Handlers) SendMessageE(ctx context.Context, chatID int64, text string, keyboard any) {
+	if err := h.bot.SendMessage(ctx, chatID, text, keyboard); err != nil {
+		h.log.Warn("telegram send failed", "chat", chatID, "err", err)
+	}
+}
+
 func (h *Handlers) handleMessage(ctx context.Context, u Update) {
 	chatID := u.Message.Chat.ID
 	from := u.Message.From
@@ -97,7 +104,7 @@ func (h *Handlers) handleMessage(ctx context.Context, u Update) {
 	case text == "/my":
 		h.sendMySubs(ctx, chatID, vu.ID)
 	default:
-		_ = h.bot.SendMessage(ctx, chatID, "Команды: /start — купить VPN, /my — мои подписки", nil)
+		h.SendMessageE(ctx, chatID, "Команды: /start — купить VPN, /my — мои подписки", nil)
 	}
 }
 
@@ -107,7 +114,7 @@ func (h *Handlers) HandleUpdateForTest(ctx context.Context, u Update) { h.handle
 func (h *Handlers) sendTariffMenu(ctx context.Context, chatID, vpnUserID int64) {
 	tariffs, err := h.db.Tariffs.List(true)
 	if err != nil || len(tariffs) == 0 {
-		_ = h.bot.SendMessage(ctx, chatID, "Тарифы временно недоступны, зайдите позже", nil)
+		h.SendMessageE(ctx, chatID, "Тарифы временно недоступны, зайдите позже", nil)
 		return
 	}
 	var rows [][]map[string]string
@@ -118,13 +125,13 @@ func (h *Handlers) sendTariffMenu(ctx context.Context, chatID, vpnUserID int64) 
 		}})
 	}
 	kb := map[string]any{"inline_keyboard": rows}
-	_ = h.bot.SendMessage(ctx, chatID, "Выберите тариф:", kb)
+	h.SendMessageE(ctx, chatID, "Выберите тариф:", kb)
 }
 
 func (h *Handlers) sendMySubs(ctx context.Context, chatID, vpnUserID int64) {
 	subs, err := h.db.Subs.ListActive()
 	if err != nil {
-		_ = h.bot.SendMessage(ctx, chatID, "Ошибка, попробуйте позже", nil)
+		h.SendMessageE(ctx, chatID, "Ошибка, попробуйте позже", nil)
 		return
 	}
 	var mine []store.Subscription
@@ -134,7 +141,7 @@ func (h *Handlers) sendMySubs(ctx context.Context, chatID, vpnUserID int64) {
 		}
 	}
 	if len(mine) == 0 {
-		_ = h.bot.SendMessage(ctx, chatID, "Активных подписок нет. /start — купить", nil)
+		h.SendMessageE(ctx, chatID, "Активных подписок нет. /start — купить", nil)
 		return
 	}
 	var b strings.Builder
@@ -143,7 +150,7 @@ func (h *Handlers) sendMySubs(ctx context.Context, chatID, vpnUserID int64) {
 		fmt.Fprintf(&b, "• Подписка #%d — осталось %d дн. (до %s)\n", s.ID, days, s.ExpiresAt.Format("02.01.2006"))
 	}
 	b.WriteString("\nПродление: /start → выбор тарифа")
-	_ = h.bot.SendMessage(ctx, chatID, b.String(), nil)
+	h.SendMessageE(ctx, chatID, b.String(), nil)
 }
 
 func (h *Handlers) handleCallback(ctx context.Context, u Update) {
@@ -162,7 +169,7 @@ func (h *Handlers) handleCallback(ctx context.Context, u Update) {
 	orderID, err := h.bill.CreateOrder(vpnUserID, tariffID)
 	if err != nil {
 		h.log.Warn("create order", "err", err)
-		_ = h.bot.SendMessage(ctx, chatOf(u), "Не удалось создать заказ, попробуйте позже", nil)
+		h.SendMessageE(ctx, chatOf(u), "Не удалось создать заказ, попробуйте позже", nil)
 		return
 	}
 
@@ -179,14 +186,14 @@ func (h *Handlers) handleCallback(ctx context.Context, u Update) {
 		h.publicURL+"/paid")
 	if err != nil {
 		h.log.Warn("create payment", "order", orderID, "err", err)
-		_ = h.bot.SendMessage(ctx, chatOf(u), "Платёжная система недоступна, попробуйте позже", nil)
+		h.SendMessageE(ctx, chatOf(u), "Платёжная система недоступна, попробуйте позже", nil)
 		return
 	}
 	if _, err := h.db.Payments.Create(orderID, "yookassa", payID); err != nil {
 		h.log.Error("save payment", "err", err)
 		return
 	}
-	_ = h.bot.SendMessage(ctx, chatOf(u), "Оплатите по ссылке (действует 24 часа):\n"+url, nil)
+	h.SendMessageE(ctx, chatOf(u), "Оплатите по ссылке (действует 24 часа):\n"+url, nil)
 }
 
 // amountKop — цена тарифа в копейках для создания платежа.
@@ -220,9 +227,7 @@ func (h *Handlers) NotifyFulfilled(vpnUserID, subID int64, _ int) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	if err := h.bot.SendMessage(ctx, *vu.TelegramID, msg, nil); err != nil {
-		h.log.Warn("notify user", "user", vpnUserID, "err", err)
-	}
+	h.SendMessageE(ctx, *vu.TelegramID, msg, nil)
 }
 
 // SubMessage — текст с подписочной ссылкой для юзера; "" если нечего выдать.
