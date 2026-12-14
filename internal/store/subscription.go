@@ -1,0 +1,134 @@
+package store
+
+import (
+	"database/sql"
+	"errors"
+	"time"
+)
+
+// Subscription — подписка клиента: UUID для VLESS, инбаунд, срок и лимиты.
+type Subscription struct {
+	ID           int64
+	VpnUserID    int64
+	InboundID    int64
+	UUID         string
+	Active       bool
+	ExpiresAt    time.Time
+	TrafficLimit *int64 // байт; nil = безлимит
+}
+
+type SubscriptionRepo struct{ db *sql.DB }
+
+func NewSubscriptionRepo(db *sql.DB) *SubscriptionRepo { return &SubscriptionRepo{db: db} }
+
+func (r *SubscriptionRepo) Create(s *Subscription) (int64, error) {
+	limit := any(nil)
+	if s.TrafficLimit != nil {
+		limit = *s.TrafficLimit
+	}
+	res, err := r.db.Exec(`INSERT INTO subscriptions(vpn_user_id, inbound_id, uuid, active, expires_at, traffic_limit_bytes)
+		VALUES (?,?,?,?,?,?)`,
+		s.VpnUserID, s.InboundID, s.UUID, b2i(s.Active), s.ExpiresAt.UTC().Format(time.RFC3339), limit)
+	if err != nil {
+		return 0, err
+	}
+	return res.LastInsertId()
+}
+
+func (r *SubscriptionRepo) Get(id int64) (*Subscription, error) {
+	var s Subscription
+	var active int
+	var expires string
+	var limit sql.NullInt64
+	err := r.db.QueryRow(`SELECT id, vpn_user_id, inbound_id, uuid, active, expires_at, traffic_limit_bytes
+		FROM subscriptions WHERE id=?`, id).
+		Scan(&s.ID, &s.VpnUserID, &s.InboundID, &s.UUID, &active, &expires, &limit)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	s.Active = active != 0
+	s.TrafficLimit = nullableInt(limit)
+	if s.ExpiresAt, err = time.Parse(time.RFC3339, expires); err != nil {
+		return nil, err
+	}
+	return &s, nil
+}
+
+// ListExpired возвращает активные подписки, срок которых уже вышел.
+func (r *SubscriptionRepo) ListExpired(now time.Time) ([]Subscription, error) {
+	rows, err := r.db.Query(`SELECT id, vpn_user_id, inbound_id, uuid, active, expires_at, traffic_limit_bytes
+		FROM subscriptions WHERE active=1 AND expires_at <= ?`, now.UTC().Format(time.RFC3339))
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []Subscription
+	for rows.Next() {
+		var s Subscription
+		var active int
+		var expires string
+		var limit sql.NullInt64
+		if err := rows.Scan(&s.ID, &s.VpnUserID, &s.InboundID, &s.UUID, &active, &expires, &limit); err != nil {
+			return nil, err
+		}
+		s.Active = active != 0
+		s.TrafficLimit = nullableInt(limit)
+		if s.ExpiresAt, err = time.Parse(time.RFC3339, expires); err != nil {
+			return nil, err
+		}
+		out = append(out, s)
+	}
+	return out, rows.Err()
+}
+
+// Extend продлевает подписку: срок = максимум(текущий, now) + дни; активирует.
+func (r *SubscriptionRepo) Extend(id int64, days int, now time.Time) error {
+	s, err := r.Get(id)
+	if err != nil {
+		return err
+	}
+	base := s.ExpiresAt
+	if base.Before(now) {
+		base = now
+	}
+	newExp := base.AddDate(0, 0, days)
+	res, err := r.db.Exec(`UPDATE subscriptions SET active=1, expires_at=? WHERE id=?`,
+		newExp.UTC().Format(time.RFC3339), id)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+// Deactivate отключает подписку (автостоп по истечении).
+func (r *SubscriptionRepo) Deactivate(id int64) error {
+	res, err := r.db.Exec(`UPDATE subscriptions SET active=0 WHERE id=?`, id)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+func b2i(b bool) int {
+	if b {
+		return 1
+	}
+	return 0
+}
+
+func nullableInt(v sql.NullInt64) *int64 {
+	if !v.Valid {
+		return nil
+	}
+	x := v.Int64
+	return &x
+}

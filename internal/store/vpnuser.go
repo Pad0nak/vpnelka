@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/hex"
 	"errors"
+	"time"
 )
 
 // VpnUser — клиент VPN-сервиса.
@@ -73,4 +74,19 @@ func NewUUID() (string, error) {
 	dst[23] = '-'
 	hex.Encode(dst[24:], b[10:])
 	return string(dst), nil
+}
+
+// NewUUIDMust — паникует при ошибке rand (практически невозможной); для тестов и простых мест.
+func NewUUIDMust() string {
+	s, err := NewUUID()
+	if err != nil {
+		panic(err)
+	}
+	return s
+}
+
+// ExpireNowForTest — тестовый хелпер: принудительно выставляет срок подписки.
+func (r *SubscriptionRepo) ExpireNowForTest(id int64, at time.Time) error {
+	_, err := r.db.Exec(`UPDATE subscriptions SET expires_at=? WHERE id=?`, at.UTC().Format(time.RFC3339), id)
+	return err
 }
