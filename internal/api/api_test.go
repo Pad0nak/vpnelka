@@ -3,9 +3,13 @@ package api
 import (
 	"bytes"
 	"encoding/json"
+	"io"
 	"log/slog"
 	"net/http"
+	"net/http/cookiejar"
 	"net/http/httptest"
+	"net/url"
+	"strings"
 	"testing"
 
 	"github.com/pad0nak/vpnelka/internal/service"
@@ -30,7 +34,9 @@ func setupAPI(t *testing.T) *httptest.Server {
 	vpnMgr := service.NewVpnManager(db, testLogger())
 	bill := service.NewBilling(db, vpnMgr, testLogger())
 	mux := http.NewServeMux()
-	New(db, bill, vpnMgr, "secret-tok").Register(mux)
+	a := New(db, bill, vpnMgr, "secret-tok")
+	a.Register(mux)
+	a.RegisterAdmin(mux)
 	srv := httptest.NewServer(mux)
 	t.Cleanup(srv.Close)
 	return srv
@@ -144,4 +150,57 @@ func itoa(v int64) string {
 		v /= 10
 	}
 	return string(buf[i:])
+}
+
+func TestAdminUI(t *testing.T) {
+	srv := setupAPI(t)
+	c := srv.Client()
+	const tok = "secret-tok"
+
+	// Логин с неверным токеном → форма с ошибкой
+	resp, err := c.PostForm(srv.URL+"/admin/login", url.Values{"token": {"wrong"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if !strings.Contains(string(body), "Неверный токен") {
+		t.Fatal("wrong-token login must show error")
+	}
+
+	// Логин с правильным токеном → редирект, cookie установлена
+	jar, _ := cookiejar.New(nil)
+	c2 := &http.Client{Jar: jar, CheckRedirect: func(*http.Request, []*http.Request) error {
+		return http.ErrUseLastResponse // не следуем — проверяем редирект сами
+	}}
+	resp, err = c2.PostForm(srv.URL+"/admin/login", url.Values{"token": {tok}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusSeeOther {
+		t.Fatalf("login: %d", resp.StatusCode)
+	}
+
+	// Страница админки отдаёт контент
+	resp, err = c2.Get(srv.URL + "/admin")
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, _ = io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if !strings.Contains(string(body), "VPNelka") {
+		t.Fatalf("admin page must render, got: %.200s", body)
+	}
+
+	// Создание тарифа формой → появился в API
+	resp, err = c2.PostForm(srv.URL+"/admin/tariffs", url.Values{"name": {"UI-тариф"}, "days": {"7"}, "price": {"99.50"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	code, body := req(t, c, http.MethodGet, srv.URL+"/api/tariffs", tok, nil)
+	if code != 200 || !strings.Contains(string(body), "UI-тариф") {
+		t.Fatalf("tariff from UI form must be created: %d %s", code, body)
+	}
 }

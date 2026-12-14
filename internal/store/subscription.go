@@ -110,8 +110,7 @@ func (r *SubscriptionRepo) GetActiveByUserInbound(vpnUserID, inboundID int64) (*
 }
 
 // ListActive возвращает все активные подписки.
-func (r *SubscriptionRepo) ListActive() ([]Subscription, error) {
-	rows, err := r.db.Query(`SELECT id, vpn_user_id, inbound_id, uuid, active, expires_at, traffic_limit_bytes, traffic_used_bytes
+func (r *SubscriptionRepo) ListActive() ([]Subscription, error) {	rows, err := r.db.Query(`SELECT id, vpn_user_id, inbound_id, uuid, active, expires_at, traffic_limit_bytes, traffic_used_bytes
 		FROM subscriptions WHERE active=1 ORDER BY id`)
 	if err != nil {
 		return nil, err
@@ -189,4 +188,31 @@ func nullableInt(v sql.NullInt64) *int64 {
 	}
 	x := v.Int64
 	return &x
+}
+
+// List — все подписки (для админки), новые сверху.
+func (r *SubscriptionRepo) List() ([]Subscription, error) {
+	rows, err := r.db.Query(`SELECT id, vpn_user_id, inbound_id, uuid, active, expires_at, traffic_limit_bytes, traffic_used_bytes
+		FROM subscriptions ORDER BY id DESC LIMIT 500`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []Subscription
+	for rows.Next() {
+		var s Subscription
+		var active int
+		var expires string
+		var limit sql.NullInt64
+		if err := rows.Scan(&s.ID, &s.VpnUserID, &s.InboundID, &s.UUID, &active, &expires, &limit, &s.TrafficUsed); err != nil {
+			return nil, err
+		}
+		s.Active = active != 0
+		s.TrafficLimit = nullableInt(limit)
+		if s.ExpiresAt, err = time.Parse(time.RFC3339, expires); err != nil {
+			return nil, err
+		}
+		out = append(out, s)
+	}
+	return out, rows.Err()
 }

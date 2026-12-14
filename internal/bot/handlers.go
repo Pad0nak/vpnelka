@@ -185,6 +185,14 @@ func (h *Handlers) handleCallback(ctx context.Context, u Update) {
 		fmt.Sprintf("VPNelka — заказ #%d", orderID),
 		h.publicURL+"/paid")
 	if err != nil {
+		// Один ретрай: у ЮKassa ключ идемпотентности стабилен, повтор безопасен.
+		ctx2, cancel2 := context.WithTimeout(context.Background(), 15*time.Second)
+		payID, url, err = h.yk.CreatePayment(ctx2,
+			fmt.Sprintf("order-%d", orderID), amountKop(tariffID, h.db),
+			fmt.Sprintf("VPNelka — заказ #%d", orderID), h.publicURL+"/paid")
+		cancel2()
+	}
+	if err != nil {
 		h.log.Warn("create payment", "order", orderID, "err", err)
 		h.SendMessageE(ctx, chatOf(u), "Платёжная система недоступна, попробуйте позже", nil)
 		return
@@ -216,6 +224,7 @@ func chatOf(u Update) int64 {
 }
 
 // NotifyFulfilled — хук для Billing.OnFulfilled: шлёт юзеру ссылку подписки.
+// Ретраи с паузой: Telegram может мигнуть, а сообщение — единственное с конфигом.
 func (h *Handlers) NotifyFulfilled(vpnUserID, subID int64, _ int) {
 	vu, err := h.db.Users.Get(vpnUserID)
 	if err != nil || vu.TelegramID == nil {
@@ -225,9 +234,17 @@ func (h *Handlers) NotifyFulfilled(vpnUserID, subID int64, _ int) {
 	if msg == "" {
 		return
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-	h.SendMessageE(ctx, *vu.TelegramID, msg, nil)
+	for attempt := 0; attempt < 3; attempt++ {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		err := h.bot.SendMessage(ctx, *vu.TelegramID, msg, nil)
+		cancel()
+		if err == nil {
+			return
+		}
+		h.log.Warn("telegram send failed", "chat", *vu.TelegramID, "attempt", attempt+1, "err", err)
+		time.Sleep(time.Duration(attempt+1) * 2 * time.Second) // 2s, 4s
+	}
+	h.log.Error("notify user failed after retries", "user", vpnUserID, "sub", subID)
 }
 
 // SubMessage — текст с подписочной ссылкой для юзера; "" если нечего выдать.

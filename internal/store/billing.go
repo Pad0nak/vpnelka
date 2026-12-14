@@ -110,6 +110,25 @@ func (r *OrderRepo) Create(vpnUserID, tariffID int64, amountKop int64) (int64, e
 	return res.LastInsertId()
 }
 
+// List — все заказы, новые сверху (для админки).
+func (r *OrderRepo) List() ([]Order, error) {
+	rows, err := r.db.Query(`SELECT id, vpn_user_id, tariff_id, status, amount_kop, created_at, paid_at
+		FROM orders ORDER BY id DESC LIMIT 200`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []Order
+	for rows.Next() {
+		o, err := scanOrder(rows.Scan)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, *o)
+	}
+	return out, rows.Err()
+}
+
 func scanOrder(scan func(dest ...any) error) (*Order, error) {
 	var o Order
 	var paid sql.NullString
