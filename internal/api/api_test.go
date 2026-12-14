@@ -1,0 +1,142 @@
+package api
+
+import (
+	"bytes"
+	"encoding/json"
+	"log/slog"
+	"net/http"
+	"net/http/httptest"
+	"testing"
+
+	"github.com/pad0nak/vpnelka/internal/service"
+	"github.com/pad0nak/vpnelka/internal/store"
+)
+
+func testLogger() *slog.Logger {
+	return slog.New(slog.NewTextHandler(discard{}, &slog.HandlerOptions{Level: slog.LevelError}))
+}
+
+type discard struct{}
+
+func (discard) Write(p []byte) (int, error) { return len(p), nil }
+
+func setupAPI(t *testing.T) *httptest.Server {
+	t.Helper()
+	db, err := store.OpenDB(t.TempDir() + "/t.db")
+	if err != nil {
+		t.Fatalf("db: %v", err)
+	}
+	t.Cleanup(func() { db.Close() })
+	vpnMgr := service.NewVpnManager(db, testLogger())
+	bill := service.NewBilling(db, vpnMgr, testLogger())
+	mux := http.NewServeMux()
+	New(db, bill, "secret-tok").Register(mux)
+	srv := httptest.NewServer(mux)
+	t.Cleanup(srv.Close)
+	return srv
+}
+
+func req(t *testing.T, c *http.Client, method, url, tok string, body any) (int, []byte) {
+	t.Helper()
+	var rdr *bytes.Reader
+	if body != nil {
+		b, _ := json.Marshal(body)
+		rdr = bytes.NewReader(b)
+	} else {
+		rdr = bytes.NewReader(nil)
+	}
+	r, err := http.NewRequest(method, url, rdr)
+	if err != nil {
+		t.Fatalf("req: %v", err)
+	}
+	if tok != "" {
+		r.Header.Set("Authorization", "Bearer "+tok)
+	}
+	resp, err := c.Do(r)
+	if err != nil {
+		t.Fatalf("do: %v", err)
+	}
+	defer resp.Body.Close()
+	var buf bytes.Buffer
+	buf.ReadFrom(resp.Body)
+	return resp.StatusCode, buf.Bytes()
+}
+
+func TestAdminAPI(t *testing.T) {
+	srv := setupAPI(t)
+	c := srv.Client()
+	const tok = "secret-tok"
+
+	// без токена — 401
+	if code, _ := req(t, c, http.MethodGet, srv.URL+"/api/tariffs", "", nil); code != 401 {
+		t.Fatalf("no auth: %d", code)
+	}
+
+	// тариф
+	code, body := req(t, c, http.MethodPost, srv.URL+"/api/tariffs", tok, store.Tariff{Name: "1 мес", Days: 30, PriceKop: 20000, Active: true})
+	if code != 201 {
+		t.Fatalf("tariff create: %d %s", code, body)
+	}
+	var idr map[string]int64
+	_ = json.Unmarshal(body, &idr)
+
+	// список тарифов
+	code, body = req(t, c, http.MethodGet, srv.URL+"/api/tariffs", tok, nil)
+	if code != 200 || !bytes.Contains(body, []byte("1 мес")) {
+		t.Fatalf("tariff list: %d %s", code, body)
+	}
+
+	// деактивация
+	code, _ = req(t, c, http.MethodPatch, srv.URL+"/api/tariffs/"+itoa(idr["id"]), tok, map[string]bool{"active": false})
+	if code != 204 {
+		t.Fatalf("tariff patch: %d", code)
+	}
+
+	// нода + инбаунд
+	code, body = req(t, c, http.MethodPost, srv.URL+"/api/nodes", tok, store.Node{Name: "n1", APIAddr: "127.0.0.1:10085"})
+	if code != 201 {
+		t.Fatalf("node create: %d", code)
+	}
+	_ = json.Unmarshal(body, &idr)
+	code, _ = req(t, c, http.MethodPost, srv.URL+"/api/inbounds", tok, store.Inbound{NodeID: idr["id"], Tag: "vless-in", Port: 443, Protocol: "vless"})
+	if code != 201 {
+		t.Fatalf("inbound create: %d", code)
+	}
+
+	// заказ по деактивированному тарифу → 400
+	code, _ = req(t, c, http.MethodPost, srv.URL+"/api/orders", tok, map[string]int64{"vpn_user_id": 1, "tariff_id": 1})
+	if code != 400 {
+		t.Fatalf("order on inactive tariff must be 400, got %d", code)
+	}
+
+	// активируем тариф обратно — он снова в списке активных
+	code, _ = req(t, c, http.MethodPatch, srv.URL+"/api/tariffs/1", tok, map[string]bool{"active": true})
+	if code != 204 {
+		t.Fatalf("tariff re-patch: %d", code)
+	}
+
+	// юзер с id=1 не существует (эндпоинт создания юзеров — M3, бот) — FOREIGN KEY → 400
+	code, _ = req(t, c, http.MethodPost, srv.URL+"/api/orders", tok, map[string]int64{"vpn_user_id": 1, "tariff_id": 1})
+	if code != 400 {
+		t.Fatalf("order for missing user must be 400, got %d", code)
+	}
+
+	// 404 на несуществующий заказ
+	if code, _ := req(t, c, http.MethodGet, srv.URL+"/api/orders/999", tok, nil); code != 404 {
+		t.Fatalf("missing order: %d", code)
+	}
+}
+
+func itoa(v int64) string {
+	if v == 0 {
+		return "0"
+	}
+	var buf [20]byte
+	i := len(buf)
+	for v > 0 {
+		i--
+		buf[i] = byte('0' + v%10)
+		v /= 10
+	}
+	return string(buf[i:])
+}

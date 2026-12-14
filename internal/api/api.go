@@ -1,0 +1,186 @@
+// Package api — HTTP API панели (админские операции).
+package api
+
+import (
+	"encoding/json"
+	"errors"
+	"net/http"
+	"strconv"
+
+	"github.com/pad0nak/vpnelka/internal/service"
+	"github.com/pad0nak/vpnelka/internal/store"
+)
+
+// API — обработчики панели. Авторизация: Bearer-токен администратора.
+type API struct {
+	db       *store.DB
+	bill     *service.Billing
+	adminTok string
+}
+
+func New(db *store.DB, bill *service.Billing, adminToken string) *API {
+	return &API{db: db, bill: bill, adminTok: adminToken}
+}
+
+// Register вешает маршруты на mux.
+func (a *API) Register(mux *http.ServeMux) {
+	mux.Handle("GET /api/tariffs", a.auth(a.listTariffs))
+	mux.Handle("POST /api/tariffs", a.auth(a.createTariff))
+	mux.Handle("PATCH /api/tariffs/{id}", a.auth(a.patchTariff))
+	mux.Handle("GET /api/nodes", a.auth(a.listNodes))
+	mux.Handle("POST /api/nodes", a.auth(a.createNode))
+	mux.Handle("POST /api/inbounds", a.auth(a.createInbound))
+	mux.Handle("GET /api/subscriptions", a.auth(a.listSubs))
+	mux.Handle("POST /api/orders", a.auth(a.createOrder))
+	mux.Handle("GET /api/orders/{id}", a.auth(a.getOrder))
+}
+
+func (a *API) auth(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if a.adminTok != "" && r.Header.Get("Authorization") != "Bearer "+a.adminTok {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		next(w, r)
+	}
+}
+
+func writeJSON(w http.ResponseWriter, code int, v any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(code)
+	_ = json.NewEncoder(w).Encode(v)
+}
+
+func writeErr(w http.ResponseWriter, err error) {
+	switch {
+	case errors.Is(err, store.ErrNotFound):
+		http.Error(w, "not found", http.StatusNotFound)
+	default:
+		http.Error(w, err.Error(), http.StatusBadRequest)
+	}
+}
+
+func pathID(r *http.Request) (int64, error) {
+	return strconv.ParseInt(r.PathValue("id"), 10, 64)
+}
+
+func (a *API) listTariffs(w http.ResponseWriter, r *http.Request) {
+	list, err := a.db.Tariffs.List(false)
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, list)
+}
+
+func (a *API) createTariff(w http.ResponseWriter, r *http.Request) {
+	var t store.Tariff
+	if err := json.NewDecoder(r.Body).Decode(&t); err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	id, err := a.db.Tariffs.Create(&t)
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusCreated, map[string]int64{"id": id})
+}
+
+func (a *API) patchTariff(w http.ResponseWriter, r *http.Request) {
+	id, err := pathID(r)
+	if err != nil {
+		http.Error(w, "bad id", http.StatusBadRequest)
+		return
+	}
+	var body struct {
+		Active *bool `json:"active"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil || body.Active == nil {
+		http.Error(w, "need {active: bool}", http.StatusBadRequest)
+		return
+	}
+	if err := a.db.Tariffs.SetActive(id, *body.Active); err != nil {
+		writeErr(w, err)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func (a *API) listNodes(w http.ResponseWriter, r *http.Request) {
+	list, err := a.db.Nodes.List()
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, list)
+}
+
+func (a *API) createNode(w http.ResponseWriter, r *http.Request) {
+	var n store.Node
+	if err := json.NewDecoder(r.Body).Decode(&n); err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	id, err := a.db.Nodes.Create(&n)
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusCreated, map[string]int64{"id": id})
+}
+
+func (a *API) createInbound(w http.ResponseWriter, r *http.Request) {
+	var in store.Inbound
+	if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	id, err := a.db.Inbounds.Create(&in)
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusCreated, map[string]int64{"id": id})
+}
+
+func (a *API) listSubs(w http.ResponseWriter, r *http.Request) {
+	list, err := a.db.Subs.ListActive()
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, list)
+}
+
+// createOrder: {"vpn_user_id":1,"tariff_id":1} → создаёт заказ.
+func (a *API) createOrder(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		VpnUserID int64 `json:"vpn_user_id"`
+		TariffID  int64 `json:"tariff_id"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	id, err := a.bill.CreateOrder(body.VpnUserID, body.TariffID)
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusCreated, map[string]int64{"id": id})
+}
+
+func (a *API) getOrder(w http.ResponseWriter, r *http.Request) {
+	id, err := pathID(r)
+	if err != nil {
+		http.Error(w, "bad id", http.StatusBadRequest)
+		return
+	}
+	o, err := a.db.Orders.Get(id)
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, o)
+}
