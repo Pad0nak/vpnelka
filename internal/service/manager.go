@@ -1,0 +1,137 @@
+package service
+
+import (
+	"context"
+	"fmt"
+	"log/slog"
+	"time"
+
+	"github.com/pad0nak/vpnelka/internal/store"
+)
+
+// VpnManager управляет раскаткой подписок на ноды.
+type VpnManager struct {
+	nodes  *store.NodeRepo
+	inb    *store.InboundRepo
+	subs   *store.SubscriptionRepo
+	log    *slog.Logger
+	dialer func(addr string) (NodeAPI, error)
+}
+
+// NodeAPI — то, что менеджер ждёт от ноды (для тестов подменяется).
+type NodeAPI interface {
+	AddVLESSUser(ctx context.Context, inboundTag, email, uuid string) error
+	RemoveVLESSUser(ctx context.Context, inboundTag, email string) error
+	Close() error
+}
+
+func NewVpnManager(db *store.DB, log *slog.Logger) *VpnManager {
+	return &VpnManager{
+		nodes:  db.Nodes,
+		inb:    db.Inbounds,
+		subs:   db.Subs,
+		log:    log,
+		dialer: defaultDialer,
+	}
+}
+
+// userEmail — стабильный email пользователя Xray из подписки.
+func userEmail(subID int64) string {
+	return fmt.Sprintf("sub-%d@vpnelka", subID)
+}
+
+// Activate создаёт подписку в БД и раскатывает пользователя на ноду.
+// Если нода недоступна — подписка создаётся в статусе active, а раскатка
+// будет повторена фоновым воркером (reconcile).
+func (m *VpnManager) Activate(ctx context.Context, vpnUserID, inboundID int64, days int, trafficLimit *int64) (int64, error) {
+	inb, err := m.inb.Get(inboundID)
+	if err != nil {
+		return 0, fmt.Errorf("inbound %d: %w", inboundID, err)
+	}
+	uuid, err := store.NewUUID()
+	if err != nil {
+		return 0, err
+	}
+	id, err := m.subs.Create(&store.Subscription{
+		VpnUserID:    vpnUserID,
+		InboundID:    inboundID,
+		UUID:         uuid,
+		Active:       true,
+		ExpiresAt:    time.Now().AddDate(0, 0, days),
+		TrafficLimit: trafficLimit,
+	})
+	if err != nil {
+		return 0, err
+	}
+
+	if err := m.pushUser(ctx, inb, id, uuid); err != nil {
+		m.log.Warn("push user failed, will retry via reconcile", "sub", id, "err", err)
+	}
+	return id, nil
+}
+
+// Extend продлевает подписку; если подписка была деактивирована — заново раскатывает юзера.
+func (m *VpnManager) Extend(ctx context.Context, subID int64, days int) error {
+	if err := m.subs.Extend(subID, days, time.Now()); err != nil {
+		return err
+	}
+	s, err := m.subs.Get(subID)
+	if err != nil {
+		return err
+	}
+	inb, err := m.inb.Get(s.InboundID)
+	if err != nil {
+		return err
+	}
+	// после продления подписка снова активна — гарантируем наличие юзера на ноде
+	return m.pushUser(ctx, inb, s.ID, s.UUID)
+}
+
+// ExpiredStop деактивирует истёкшие подписки и снимает юзеров с нод.
+func (m *VpnManager) ExpiredStop(ctx context.Context) (int, error) {
+	expired, err := m.subs.ListExpired(time.Now())
+	if err != nil {
+		return 0, err
+	}
+	stopped := 0
+	for _, s := range expired {
+		if inb, err := m.inb.Get(s.InboundID); err == nil {
+			if err := m.dropUser(ctx, inb, s.ID); err != nil {
+				m.log.Warn("drop user failed", "sub", s.ID, "err", err)
+			}
+		}
+		if err := m.subs.Deactivate(s.ID); err != nil {
+			m.log.Warn("deactivate failed", "sub", s.ID, "err", err)
+			continue
+		}
+		stopped++
+	}
+	return stopped, nil
+}
+
+// pushUser идентемпотентно добавляет юзера на ноду.
+func (m *VpnManager) pushUser(ctx context.Context, inb *store.Inbound, subID int64, uuid string) error {
+	node, err := m.nodes.Get(inb.NodeID)
+	if err != nil {
+		return fmt.Errorf("node %d: %w", inb.NodeID, err)
+	}
+	c, err := m.dialer(node.APIAddr)
+	if err != nil {
+		return err
+	}
+	defer c.Close()
+	return c.AddVLESSUser(ctx, inb.Tag, userEmail(subID), uuid)
+}
+
+func (m *VpnManager) dropUser(ctx context.Context, inb *store.Inbound, subID int64) error {
+	node, err := m.nodes.Get(inb.NodeID)
+	if err != nil {
+		return fmt.Errorf("node %d: %w", inb.NodeID, err)
+	}
+	c, err := m.dialer(node.APIAddr)
+	if err != nil {
+		return err
+	}
+	defer c.Close()
+	return c.RemoveVLESSUser(ctx, inb.Tag, userEmail(subID))
+}
