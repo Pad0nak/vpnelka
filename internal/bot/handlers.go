@@ -1,0 +1,214 @@
+package bot
+
+import (
+	"context"
+	"fmt"
+	"log/slog"
+	"strings"
+	"time"
+
+	"github.com/pad0nak/vpnelka/internal/service"
+	"github.com/pad0nak/vpnelka/internal/store"
+	"github.com/pad0nak/vpnelka/internal/yookassa"
+)
+
+// Handlers — бизнес-логика бота поверх стора и биллинга.
+type Handlers struct {
+	db        *store.DB
+	bill      *service.Billing
+	bot       *Bot
+	log       *slog.Logger
+	yk        *yookassa.Client // nil → оплата ссылками не работает
+	publicURL string           // base URL панели для return_url
+}
+
+func NewHandlers(db *store.DB, bill *service.Billing, b *Bot, log *slog.Logger, yk *yookassa.Client, publicURL string) *Handlers {
+	return &Handlers{db: db, bill: bill, bot: b, log: log, yk: yk, publicURL: publicURL}
+}
+
+// Run запускает Long Polling до отмены ctx.
+func (h *Handlers) Run(ctx context.Context) error {
+	username, err := h.bot.Me(ctx)
+	if err != nil {
+		return fmt.Errorf("getMe: %w", err)
+	}
+	h.log.Info("bot started", "username", username)
+
+	offset := 0
+	for {
+		updates, err := h.bot.GetUpdates(ctx, offset)
+		if err != nil {
+			if ctx.Err() != nil {
+				return nil
+			}
+			h.log.Warn("getUpdates failed", "err", err)
+			select {
+			case <-ctx.Done():
+				return nil
+			case <-time.After(3 * time.Second):
+			}
+			continue
+		}
+		for _, u := range updates {
+			offset = u.UpdateID + 1
+			h.handle(ctx, u)
+		}
+	}
+}
+
+func (h *Handlers) handle(ctx context.Context, u Update) {
+	defer func() {
+		if r := recover(); r != nil {
+			h.log.Error("panic in handler", "panic", r)
+		}
+	}()
+
+	switch {
+	case u.Message != nil && u.Message.From != nil:
+		h.handleMessage(ctx, u)
+	case u.CallbackQuery != nil:
+		h.handleCallback(ctx, u)
+	}
+}
+
+func (h *Handlers) handleMessage(ctx context.Context, u Update) {
+	chatID := u.Message.Chat.ID
+	from := u.Message.From
+	text := strings.TrimSpace(u.Message.Text)
+
+	// Регистрируем/находим пользователя по telegram ID.
+	vu, err := h.db.Users.GetByTelegramID(from.ID)
+	if err == store.ErrNotFound {
+		id, cerr := h.db.Users.Create(&store.VpnUser{TelegramID: &from.ID, Note: "@" + from.Username})
+		if cerr != nil {
+			h.log.Error("create user", "err", cerr)
+			return
+		}
+		vu, err = h.db.Users.Get(id)
+	}
+	if err != nil {
+		h.log.Error("get user", "err", err)
+		return
+	}
+
+	switch {
+	case text == "/start":
+		h.sendTariffMenu(ctx, chatID, vu.ID)
+	case text == "/my":
+		h.sendMySubs(ctx, chatID, vu.ID)
+	default:
+		_ = h.bot.SendMessage(ctx, chatID, "Команды: /start — купить VPN, /my — мои подписки", nil)
+	}
+}
+
+// HandleUpdateForTest — прямой вызов обработчика (мимо polling-цикла).
+func (h *Handlers) HandleUpdateForTest(ctx context.Context, u Update) { h.handle(ctx, u) }
+
+func (h *Handlers) sendTariffMenu(ctx context.Context, chatID, vpnUserID int64) {
+	tariffs, err := h.db.Tariffs.List(true)
+	if err != nil || len(tariffs) == 0 {
+		_ = h.bot.SendMessage(ctx, chatID, "Тарифы временно недоступны, зайдите позже", nil)
+		return
+	}
+	var rows [][]map[string]string
+	for _, t := range tariffs {
+		rows = append(rows, []map[string]string{{
+			"text":          fmt.Sprintf("%s — %s ₽ (%d дн.)", t.Name, rub(t.PriceKop), t.Days),
+			"callback_data": fmt.Sprintf("buy:%d:%d", t.ID, vpnUserID),
+		}})
+	}
+	kb := map[string]any{"inline_keyboard": rows}
+	_ = h.bot.SendMessage(ctx, chatID, "Выберите тариф:", kb)
+}
+
+func (h *Handlers) sendMySubs(ctx context.Context, chatID, vpnUserID int64) {
+	subs, err := h.db.Subs.ListActive()
+	if err != nil {
+		_ = h.bot.SendMessage(ctx, chatID, "Ошибка, попробуйте позже", nil)
+		return
+	}
+	var mine []store.Subscription
+	for _, s := range subs {
+		if s.VpnUserID == vpnUserID {
+			mine = append(mine, s)
+		}
+	}
+	if len(mine) == 0 {
+		_ = h.bot.SendMessage(ctx, chatID, "Активных подписок нет. /start — купить", nil)
+		return
+	}
+	var b strings.Builder
+	for _, s := range mine {
+		days := int(time.Until(s.ExpiresAt).Hours() / 24)
+		fmt.Fprintf(&b, "• Подписка #%d — осталось %d дн. (до %s)\n", s.ID, days, s.ExpiresAt.Format("02.01.2006"))
+	}
+	b.WriteString("\nПродление: /start → выбор тарифа")
+	_ = h.bot.SendMessage(ctx, chatID, b.String(), nil)
+}
+
+func (h *Handlers) handleCallback(ctx context.Context, u Update) {
+	cb := u.CallbackQuery
+	_ = h.bot.AnswerCallback(ctx, cb.ID, "")
+
+	parts := strings.SplitN(cb.Data, ":", 3)
+	if len(parts) != 3 || parts[0] != "buy" {
+		return
+	}
+	var tariffID int64
+	fmt.Sscanf(parts[1], "%d", &tariffID)
+	var vpnUserID int64
+	fmt.Sscanf(parts[2], "%d", &vpnUserID)
+
+	orderID, err := h.bill.CreateOrder(vpnUserID, tariffID)
+	if err != nil {
+		h.log.Warn("create order", "err", err)
+		_ = h.bot.SendMessage(ctx, chatOf(u), "Не удалось создать заказ, попробуйте позже", nil)
+		return
+	}
+
+	// ЮKassa: создаём платёж и даём ссылку на оплату.
+	if h.yk == nil {
+		_ = h.bot.SendMessage(ctx, chatOf(u),
+			fmt.Sprintf("Заказ #%d создан, но оплата не настроена на сервере.", orderID), nil)
+		return
+	}
+	payID, url, err := h.yk.CreatePayment(ctx,
+		fmt.Sprintf("order-%d", orderID), // стабильный ключ идемпотентности по заказу
+		amountKop(tariffID, h.db),
+		fmt.Sprintf("VPNelka — заказ #%d", orderID),
+		h.publicURL+"/paid")
+	if err != nil {
+		h.log.Warn("create payment", "order", orderID, "err", err)
+		_ = h.bot.SendMessage(ctx, chatOf(u), "Платёжная система недоступна, попробуйте позже", nil)
+		return
+	}
+	if _, err := h.db.Payments.Create(orderID, "yookassa", payID); err != nil {
+		h.log.Error("save payment", "err", err)
+		return
+	}
+	_ = h.bot.SendMessage(ctx, chatOf(u), "Оплатите по ссылке (действует 24 часа):\n"+url, nil)
+}
+
+// amountKop — цена тарифа в копейках для создания платежа.
+func amountKop(tariffID int64, db *store.DB) int64 {
+	t, err := db.Tariffs.Get(tariffID)
+	if err != nil {
+		return 0
+	}
+	return t.PriceKop
+}
+
+func chatOf(u Update) int64 {
+	if u.Message != nil {
+		return u.Message.Chat.ID
+	}
+	if u.CallbackQuery != nil {
+		return u.CallbackQuery.From.ID
+	}
+	return 0
+}
+
+// rub — копейки → строка рублей.
+func rub(kop int64) string {
+	return fmt.Sprintf("%d.%02d", kop/100, kop%100)
+}

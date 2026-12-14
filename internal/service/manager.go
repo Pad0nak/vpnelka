@@ -35,6 +35,9 @@ func NewVpnManager(db *store.DB, log *slog.Logger) *VpnManager {
 	}
 }
 
+// SetDialer подменяет конструктор нодовых клиентов (для тестов).
+func (m *VpnManager) SetDialer(d func(addr string) (NodeAPI, error)) { m.dialer = d }
+
 // userEmail — стабильный email пользователя Xray из подписки.
 func userEmail(subID int64) string {
 	return fmt.Sprintf("sub-%d@vpnelka", subID)
