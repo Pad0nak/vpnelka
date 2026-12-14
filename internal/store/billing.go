@@ -1,0 +1,287 @@
+package store
+
+import (
+	"database/sql"
+	"errors"
+	"time"
+)
+
+// Tariff — тарифный план продажи.
+type Tariff struct {
+	ID       int64
+	Name     string
+	Days     int   // длительность в днях
+	PriceKop int64 // цена в копейках
+	Active   bool
+}
+
+type TariffRepo struct{ db *sql.DB }
+
+func NewTariffRepo(db *sql.DB) *TariffRepo { return &TariffRepo{db: db} }
+
+func (r *TariffRepo) Create(t *Tariff) (int64, error) {
+	res, err := r.db.Exec(`INSERT INTO tariffs(name, days, price_kop, active) VALUES (?,?,?,?)`,
+		t.Name, t.Days, t.PriceKop, b2i(t.Active))
+	if err != nil {
+		return 0, err
+	}
+	return res.LastInsertId()
+}
+
+func (r *TariffRepo) List(activeOnly bool) ([]Tariff, error) {
+	q := `SELECT id, name, days, price_kop, active FROM tariffs`
+	if activeOnly {
+		q += ` WHERE active=1`
+	}
+	q += ` ORDER BY price_kop`
+	rows, err := r.db.Query(q)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []Tariff
+	for rows.Next() {
+		var t Tariff
+		var active int
+		if err := rows.Scan(&t.ID, &t.Name, &t.Days, &t.PriceKop, &active); err != nil {
+			return nil, err
+		}
+		t.Active = active != 0
+		out = append(out, t)
+	}
+	return out, rows.Err()
+}
+
+func (r *TariffRepo) Get(id int64) (*Tariff, error) {
+	var t Tariff
+	var active int
+	err := r.db.QueryRow(`SELECT id, name, days, price_kop, active FROM tariffs WHERE id=?`, id).
+		Scan(&t.ID, &t.Name, &t.Days, &t.PriceKop, &active)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	t.Active = active != 0
+	return &t, nil
+}
+
+func (r *TariffRepo) SetActive(id int64, active bool) error {
+	res, err := r.db.Exec(`UPDATE tariffs SET active=? WHERE id=?`, b2i(active), id)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+// Order — заказ на продление/покупку подписки.
+type Order struct {
+	ID        int64
+	VpnUserID int64
+	TariffID  int64
+	Status    string // pending | paid | failed | canceled
+	AmountKop int64
+	CreatedAt time.Time
+	PaidAt    *time.Time
+}
+
+const (
+	OrderPending  = "pending"
+	OrderPaid     = "paid"
+	OrderFailed   = "failed"
+	OrderCanceled = "canceled"
+)
+
+type OrderRepo struct{ db *sql.DB }
+
+func NewOrderRepo(db *sql.DB) *OrderRepo { return &OrderRepo{db: db} }
+
+// Create создаёт pending-заказ с ценой тарифа на момент покупки.
+func (r *OrderRepo) Create(vpnUserID, tariffID int64, amountKop int64) (int64, error) {
+	res, err := r.db.Exec(`INSERT INTO orders(vpn_user_id, tariff_id, status, amount_kop, created_at) VALUES (?,?,?,?,?)`,
+		vpnUserID, tariffID, OrderPending, amountKop, time.Now().UTC().Format(time.RFC3339))
+	if err != nil {
+		return 0, err
+	}
+	return res.LastInsertId()
+}
+
+func scanOrder(scan func(dest ...any) error) (*Order, error) {
+	var o Order
+	var paid sql.NullString
+	var created string
+	if err := scan(&o.ID, &o.VpnUserID, &o.TariffID, &o.Status, &o.AmountKop, &created, &paid); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, ErrNotFound
+		}
+		return nil, err
+	}
+	if e := parseTime(created, &o.CreatedAt); e != nil {
+		return nil, e
+	}
+	if paid.Valid {
+		t, e := time.Parse(time.RFC3339, paid.String)
+		if e != nil {
+			return nil, e
+		}
+		o.PaidAt = &t
+	}
+	return &o, nil
+}
+
+// parseDBTime парсит время в одном из двух форматов БД:
+// RFC3339 (наши записи) или SQLite datetime('now') — "2006-01-02 15:04:05" (дефолт схемы, UTC).
+func parseDBTime(s string) (time.Time, error) {
+	if t, err := time.Parse(time.RFC3339, s); err == nil {
+		return t, nil
+	}
+	return time.ParseInLocation("2006-01-02 15:04:05", s, time.UTC)
+}
+
+func parseTime(s string, dst *time.Time) error {
+	t, err := parseDBTime(s)
+	if err != nil {
+		return err
+	}
+	*dst = t
+	return nil
+}
+
+func (r *OrderRepo) Get(id int64) (*Order, error) {
+	return scanOrder(func(dest ...any) error {
+		return r.db.QueryRow(`SELECT id, vpn_user_id, tariff_id, status, amount_kop, created_at, paid_at FROM orders WHERE id=?`, id).
+			Scan(dest...)
+	})
+}
+
+// MarkPaid атомарно переводит pending-заказ в paid (идемпотентно по id).
+// Возвращает true, если переход выполнен в этом вызове (не был оплачен ранее).
+func (r *OrderRepo) MarkPaid(id int64, paidAt time.Time) (bool, error) {
+	res, err := r.db.Exec(`UPDATE orders SET status=?, paid_at=? WHERE id=? AND status=?`,
+		OrderPaid, paidAt.UTC().Format(time.RFC3339), id, OrderPending)
+	if err != nil {
+		return false, err
+	}
+	n, _ := res.RowsAffected()
+	return n > 0, nil
+}
+
+func (r *OrderRepo) SetStatus(id int64, status string) error {
+	res, err := r.db.Exec(`UPDATE orders SET status=? WHERE id=?`, status, id)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+// Payment — платёж провайдера, привязанный к заказу.
+type Payment struct {
+	ID          int64
+	OrderID     int64
+	Provider    string // yookassa | cryptobot | stars
+	ProviderID  string
+	Status      string // pending | succeeded | canceled
+	CreatedAt   time.Time
+	ConfirmedAt *time.Time
+}
+
+const (
+	PayPending   = "pending"
+	PaySucceeded = "succeeded"
+	PayCanceled  = "canceled"
+)
+
+type PaymentRepo struct{ db *sql.DB }
+
+func NewPaymentRepo(db *sql.DB) *PaymentRepo { return &PaymentRepo{db: db} }
+
+// Get возвращает платёж по внутреннему ID.
+func (r *PaymentRepo) Get(id int64) (*Payment, error) {
+	var p Payment
+	var confirmed sql.NullString
+	var created string
+	err := r.db.QueryRow(`SELECT id, order_id, provider, provider_id, status, created_at, confirmed_at
+		FROM payments WHERE id=?`, id).
+		Scan(&p.ID, &p.OrderID, &p.Provider, &p.ProviderID, &p.Status, &created, &confirmed)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	if err := parseTime(created, &p.CreatedAt); err != nil {
+		return nil, err
+	}
+	if confirmed.Valid {
+		t, e := parseDBTime(confirmed.String)
+		if e != nil {
+			return nil, e
+		}
+		p.ConfirmedAt = &t
+	}
+	return &p, nil
+}
+
+func (r *PaymentRepo) Create(orderID int64, provider, providerID string) (int64, error) {
+	res, err := r.db.Exec(`INSERT INTO payments(order_id, provider, provider_id, status, created_at) VALUES (?,?,?,?,?)`,
+		orderID, provider, providerID, PayPending, time.Now().UTC().Format(time.RFC3339))
+	if err != nil {
+		return 0, err
+	}
+	return res.LastInsertId()
+}
+
+// GetByProvider находит платёж по (provider, provider_id) — ключ идемпотентности webhook'ов.
+func (r *PaymentRepo) GetByProvider(provider, providerID string) (*Payment, error) {
+	var p Payment
+	var confirmed sql.NullString
+	var created string
+	err := r.db.QueryRow(`SELECT id, order_id, provider, provider_id, status, created_at, confirmed_at
+		FROM payments WHERE provider=? AND provider_id=?`, provider, providerID).
+		Scan(&p.ID, &p.OrderID, &p.Provider, &p.ProviderID, &p.Status, &created, &confirmed)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	if err := parseTime(created, &p.CreatedAt); err != nil {
+		return nil, err
+	}
+	if confirmed.Valid {
+		t, e := time.Parse(time.RFC3339, confirmed.String)
+		p.ConfirmedAt = &t
+		_ = e
+	}
+	return &p, nil
+}
+
+// MarkSucceeded атомарно переводит pending-платёж в succeeded.
+// Возвращает true, если переход выполнен в этом вызове.
+func (r *PaymentRepo) MarkSucceeded(id int64, at time.Time) (bool, error) {
+	res, err := r.db.Exec(`UPDATE payments SET status=?, confirmed_at=? WHERE id=? AND status=?`,
+		PaySucceeded, at.UTC().Format(time.RFC3339), id, PayPending)
+	if err != nil {
+		return false, err
+	}
+	n, _ := res.RowsAffected()
+	return n > 0, nil
+}
+
+func (r *PaymentRepo) SetStatus(id int64, status string) error {
+	res, err := r.db.Exec(`UPDATE payments SET status=? WHERE id=?`, status, id)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}

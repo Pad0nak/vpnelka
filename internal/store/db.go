@@ -5,10 +5,13 @@ import "database/sql"
 // DB — агрегат всех репозиториев поверх одного соединения.
 type DB struct {
 	*sql.DB
-	Nodes        *NodeRepo
-	Inbounds     *InboundRepo
-	Users        *VpnUserRepo
-	Subs         *SubscriptionRepo
+	Nodes    *NodeRepo
+	Inbounds *InboundRepo
+	Users    *VpnUserRepo
+	Subs     *SubscriptionRepo
+	Tariffs  *TariffRepo
+	Orders   *OrderRepo
+	Payments *PaymentRepo
 }
 
 // OpenDB открывает БД и собирает репозитории.
@@ -23,5 +26,8 @@ func OpenDB(path string) (*DB, error) {
 		Inbounds: NewInboundRepo(sqldb),
 		Users:    NewVpnUserRepo(sqldb),
 		Subs:     NewSubscriptionRepo(sqldb),
+		Tariffs:  NewTariffRepo(sqldb),
+		Orders:   NewOrderRepo(sqldb),
+		Payments: NewPaymentRepo(sqldb),
 	}, nil
 }

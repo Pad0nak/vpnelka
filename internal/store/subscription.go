@@ -84,6 +84,57 @@ func (r *SubscriptionRepo) ListExpired(now time.Time) ([]Subscription, error) {
 	return out, rows.Err()
 }
 
+// GetActiveByUserInbound возвращает активную подписку пользователя на инбаунде.
+func (r *SubscriptionRepo) GetActiveByUserInbound(vpnUserID, inboundID int64) (*Subscription, error) {
+	var s Subscription
+	var active int
+	var expires string
+	var limit sql.NullInt64
+	err := r.db.QueryRow(`SELECT id, vpn_user_id, inbound_id, uuid, active, expires_at, traffic_limit_bytes
+		FROM subscriptions WHERE vpn_user_id=? AND inbound_id=? AND active=1 ORDER BY id LIMIT 1`,
+		vpnUserID, inboundID).
+		Scan(&s.ID, &s.VpnUserID, &s.InboundID, &s.UUID, &active, &expires, &limit)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	s.Active = active != 0
+	s.TrafficLimit = nullableInt(limit)
+	if err := parseTime(expires, &s.ExpiresAt); err != nil {
+		return nil, err
+	}
+	return &s, nil
+}
+
+// ListActive возвращает все активные подписки.
+func (r *SubscriptionRepo) ListActive() ([]Subscription, error) {
+	rows, err := r.db.Query(`SELECT id, vpn_user_id, inbound_id, uuid, active, expires_at, traffic_limit_bytes
+		FROM subscriptions WHERE active=1 ORDER BY id`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []Subscription
+	for rows.Next() {
+		var s Subscription
+		var active int
+		var expires string
+		var limit sql.NullInt64
+		if err := rows.Scan(&s.ID, &s.VpnUserID, &s.InboundID, &s.UUID, &active, &expires, &limit); err != nil {
+			return nil, err
+		}
+		s.Active = active != 0
+		s.TrafficLimit = nullableInt(limit)
+		if err := parseTime(expires, &s.ExpiresAt); err != nil {
+			return nil, err
+		}
+		out = append(out, s)
+	}
+	return out, rows.Err()
+}
+
 // Extend продлевает подписку: срок = максимум(текущий, now) + дни; активирует.
 func (r *SubscriptionRepo) Extend(id int64, days int, now time.Time) error {
 	s, err := r.Get(id)

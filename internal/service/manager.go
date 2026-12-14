@@ -87,6 +87,57 @@ func (m *VpnManager) Extend(ctx context.Context, subID int64, days int) error {
 	return m.pushUser(ctx, inb, s.ID, s.UUID)
 }
 
+// ExtendOrCreate выдаёт тариф пользователю: продлевает существующую активную
+// подписку на инбаунде или создаёт новую (с раскаткой на ноду).
+func (m *VpnManager) ExtendOrCreate(ctx context.Context, vpnUserID, inboundID int64, days int) error {
+	s, err := m.subs.GetActiveByUserInbound(vpnUserID, inboundID)
+	switch {
+	case err == nil:
+		return m.extendByID(ctx, s.ID, days)
+	case err == store.ErrNotFound:
+		_, err := m.Activate(ctx, vpnUserID, inboundID, days, nil)
+		return err
+	default:
+		return err
+	}
+}
+
+// extendByID — Extend + повторная раскатка при недоступности ноды не роняет операцию.
+func (m *VpnManager) extendByID(ctx context.Context, subID int64, days int) error {
+	if err := m.Extend(ctx, subID, days); err != nil {
+		// нода может быть недоступна — подписка в БД уже продлена, раскатку повторит reconcile
+		m.log.Warn("extend push failed, will retry via reconcile", "sub", subID, "err", err)
+	}
+	return nil
+}
+
+// Reconcile чинит рассинхрон БД↔ноды: для каждой активной подписки гарантирует
+// наличие юзера на ноде. Вызывается планировщиком; ошибки логируются, не фатальны.
+func (m *VpnManager) Reconcile(ctx context.Context) (fixed int) {
+	subs, err := m.allActive()
+	if err != nil {
+		m.log.Warn("reconcile: list subs", "err", err)
+		return 0
+	}
+	for _, s := range subs {
+		inb, err := m.inb.Get(s.InboundID)
+		if err != nil {
+			continue
+		}
+		if err := m.pushUser(ctx, inb, s.ID, s.UUID); err != nil {
+			m.log.Warn("reconcile: push", "sub", s.ID, "err", err)
+			continue
+		}
+		fixed++
+	}
+	return fixed
+}
+
+// allActive — активные подписки всех пользователей.
+func (m *VpnManager) allActive() ([]store.Subscription, error) {
+	return m.subs.ListActive()
+}
+
 // ExpiredStop деактивирует истёкшие подписки и снимает юзеров с нод.
 func (m *VpnManager) ExpiredStop(ctx context.Context) (int, error) {
 	expired, err := m.subs.ListExpired(time.Now())
