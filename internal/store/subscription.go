@@ -8,13 +8,13 @@ import (
 
 // Subscription — подписка клиента: UUID для VLESS, инбаунд, срок и лимиты.
 type Subscription struct {
-	ID           int64
-	VpnUserID    int64
-	InboundID    int64
-	UUID         string
-	Active       bool
-	ExpiresAt    time.Time
-	TrafficLimit *int64 // байт; nil = безлимит
+	ID           int64    `json:"id"`
+	VpnUserID    int64    `json:"vpn_user_id"`
+	InboundID    int64    `json:"inbound_id"`
+	UUID         string   `json:"uuid"`
+	Active       bool     `json:"active"`
+	ExpiresAt    time.Time `json:"expires_at"`
+	TrafficLimit *int64   `json:"traffic_limit_bytes"` // байт; nil = безлимит
 }
 
 type SubscriptionRepo struct{ db *sql.DB }

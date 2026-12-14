@@ -8,11 +8,11 @@ import (
 
 // Tariff — тарифный план продажи.
 type Tariff struct {
-	ID       int64
-	Name     string
-	Days     int   // длительность в днях
-	PriceKop int64 // цена в копейках
-	Active   bool
+	ID       int64  `json:"id"`
+	Name     string `json:"name"`
+	Days     int    `json:"days"`      // длительность в днях
+	PriceKop int64  `json:"price_kop"` // цена в копейках
+	Active   bool   `json:"active"`
 }
 
 type TariffRepo struct{ db *sql.DB }
@@ -80,13 +80,13 @@ func (r *TariffRepo) SetActive(id int64, active bool) error {
 
 // Order — заказ на продление/покупку подписки.
 type Order struct {
-	ID        int64
-	VpnUserID int64
-	TariffID  int64
-	Status    string // pending | paid | failed | canceled
-	AmountKop int64
-	CreatedAt time.Time
-	PaidAt    *time.Time
+	ID        int64      `json:"id"`
+	VpnUserID int64      `json:"vpn_user_id"`
+	TariffID  int64      `json:"tariff_id"`
+	Status    string     `json:"status"` // pending | paid | failed | canceled
+	AmountKop int64      `json:"amount_kop"`
+	CreatedAt time.Time  `json:"created_at"`
+	PaidAt    *time.Time `json:"paid_at"`
 }
 
 const (
@@ -183,13 +183,13 @@ func (r *OrderRepo) SetStatus(id int64, status string) error {
 
 // Payment — платёж провайдера, привязанный к заказу.
 type Payment struct {
-	ID          int64
-	OrderID     int64
-	Provider    string // yookassa | cryptobot | stars
-	ProviderID  string
-	Status      string // pending | succeeded | canceled
-	CreatedAt   time.Time
-	ConfirmedAt *time.Time
+	ID          int64      `json:"id"`
+	OrderID     int64      `json:"order_id"`
+	Provider    string     `json:"provider"` // yookassa | manual | cryptobot | stars
+	ProviderID  string     `json:"provider_id"`
+	Status      string     `json:"status"` // pending | succeeded | canceled
+	CreatedAt   time.Time  `json:"created_at"`
+	ConfirmedAt *time.Time `json:"confirmed_at"`
 }
 
 const (

@@ -10,11 +10,11 @@ var ErrNotFound = errors.New("not found")
 
 // Node — VPN-нода с Xray-core и открытым gRPC API.
 type Node struct {
-	ID      int64
-	Name    string
-	APIAddr string // host:port gRPC API Xray
-	Remark  string
-	Host    string // публичный адрес для клиентских подключений
+	ID      int64  `json:"id"`
+	Name    string `json:"name"`
+	APIAddr string `json:"api_addr"` // host:port gRPC API Xray
+	Remark  string `json:"remark"`
+	Host    string `json:"host"` // публичный адрес для клиентских подключений
 }
 
 type NodeRepo struct{ db *sql.DB }

@@ -10,10 +10,10 @@ import (
 
 // VpnUser — клиент VPN-сервиса.
 type VpnUser struct {
-	ID         int64
-	TelegramID *int64
-	Email      *string
-	Note       string
+	ID         int64   `json:"id"`
+	TelegramID *int64  `json:"telegram_id"`
+	Email      *string `json:"email"`
+	Note       string  `json:"note"`
 }
 
 type VpnUserRepo struct{ db *sql.DB }

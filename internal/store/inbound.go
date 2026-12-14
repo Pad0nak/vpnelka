@@ -7,11 +7,11 @@ import (
 
 // Inbound — инбаунд Xray на ноде (тег + порт + протокол).
 type Inbound struct {
-	ID       int64
-	NodeID   int64
-	Tag      string
-	Port     int
-	Protocol string
+	ID       int64  `json:"id"`
+	NodeID   int64  `json:"node_id"`
+	Tag      string `json:"tag"`
+	Port     int    `json:"port"`
+	Protocol string `json:"protocol"`
 }
 
 type InboundRepo struct{ db *sql.DB }
