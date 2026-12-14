@@ -34,6 +34,7 @@ func (a *API) Register(mux *http.ServeMux) {
 	mux.Handle("GET /api/nodes", a.auth(a.listNodes))
 	mux.Handle("POST /api/nodes", a.auth(a.createNode))
 	mux.Handle("POST /api/inbounds", a.auth(a.createInbound))
+	mux.Handle("PATCH /api/inbounds/{id}", a.auth(a.patchInbound))
 	mux.Handle("DELETE /api/inbounds/{id}", a.auth(a.deleteInbound))
 	mux.Handle("GET /api/subscriptions", a.auth(a.listSubs))
 	mux.Handle("PATCH /api/subscriptions/{id}/inbound", a.auth(a.moveSub))
@@ -150,6 +151,64 @@ func (a *API) createInbound(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusCreated, map[string]int64{"id": id})
+}
+
+// patchInbound: {"sni":"...","public_key":"...","short_id":"...","security":"...","port":N}
+// — правка транспортных параметров инбаунда без пересоздания.
+func (a *API) patchInbound(w http.ResponseWriter, r *http.Request) {
+	id, err := pathID(r)
+	if err != nil {
+		http.Error(w, "bad id", http.StatusBadRequest)
+		return
+	}
+	in, err := a.db.Inbounds.Get(id)
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	var body struct {
+		Security    *string `json:"security"`
+		SNI         *string `json:"sni"`
+		Fingerprint *string `json:"fingerprint"`
+		PublicKey   *string `json:"public_key"`
+		ShortID     *string `json:"short_id"`
+		Flow        *string `json:"flow"`
+		Port        *int    `json:"port"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		http.Error(w, "bad body", http.StatusBadRequest)
+		return
+	}
+	if body.Security != nil {
+		in.Security = *body.Security
+	}
+	if body.SNI != nil {
+		in.SNI = *body.SNI
+	}
+	if body.Fingerprint != nil {
+		in.Fingerprint = *body.Fingerprint
+	}
+	if body.PublicKey != nil {
+		in.PublicKey = *body.PublicKey
+	}
+	if body.ShortID != nil {
+		in.ShortID = *body.ShortID
+	}
+	if body.Flow != nil {
+		in.Flow = *body.Flow
+	}
+	if body.Port != nil {
+		in.Port = *body.Port
+	}
+	if in.Security == store.SecReality && (in.PublicKey == "" || in.SNI == "") {
+		http.Error(w, "для reality нужны pbk и sni", http.StatusBadRequest)
+		return
+	}
+	if err := a.db.Inbounds.Update(in); err != nil {
+		writeErr(w, err)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
 }
 
 func (a *API) deleteInbound(w http.ResponseWriter, r *http.Request) {

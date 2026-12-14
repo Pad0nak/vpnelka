@@ -30,6 +30,32 @@ curl http://127.0.0.1:8080/healthz   # {"status":"ok",...}
 Обновление: `make build && sudo ./install.sh && sudo systemctl restart vpnelka` (перезапишет бинарник; БД не трогает — рестарт нужен, т.к. `enable --now` не перезапускает работающий сервис).
 Удаление: `sudo ./install.sh --uninstall` (БД и конфиг остаются).
 
+## Настройка ноды: транспорт и Reality
+
+Ссылки, которые получает клиент, строятся из параметров **инбаунда** в панели.
+`security=none` — открытый текст, годится для тестов; для прода нужен **reality** (VLESS + REALITY).
+
+Порядок:
+
+1. Сгенерируйте пару ключей: `vpnelka -reality-gen`
+   (первая строка — приватный ключ в конфиг Xray, вторая — публичный в панель).
+2. В Xray-ноде опишите инбаунд:
+   ```json
+   {"listen":"0.0.0.0","port":443,"protocol":"vless","tag":"vless-in",
+    "settings":{"clients":[],"decryption":"none"},
+    "streamSettings":{"network":"tcp","security":"reality",
+     "realitySettings":{"dest":"www.cloudflare.com:443","serverNames":["www.cloudflare.com"],
+      "privateKey":"<приватный ключ>","shortIds":["ab"]}}}
+   ```
+   `dest` должен отвечать с самой ноды (`curl -I https://www.cloudflare.com`) — иначе reality не поднимется.
+3. В админке (вкладка «Инбаунды») создайте инбаунд: порт `443`, тег `vless-in`,
+   security `reality`, sni `www.cloudflare.com`, fp `chrome`, pbk — публичный ключ, sid `ab`, flow `xtls-rprx-vision`.
+   Форма не даст сохранить reality без pbk/sni.
+4. Панель при выдаче подписки сама проверяет host ноды и transport-параметры:
+   без них юзер не получит заведомо нерабочую ссылку.
+
+`security=none` в ссылке означает, что трафик клиента до ноды не шифруется.
+
 ## Веб-админка
 
 `http://<адрес-панели>/admin` — вход админ-токеном из `VPNELKA_ADMIN_TOKEN`:

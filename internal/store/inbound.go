@@ -116,6 +116,21 @@ func (r *InboundRepo) Get(id int64) (*Inbound, error) {
 	return scanInbound(r.db.QueryRow(`SELECT `+inboundCols+` FROM inbounds WHERE id=?`, id).Scan)
 }
 
+// Update сохраняет изменяемые поля инбаунда (транспорт и порт).
+func (r *InboundRepo) Update(in *Inbound) error {
+	res, err := r.db.Exec(`UPDATE inbounds SET port=?, network=?, security=?, sni=?,
+		fingerprint=?, public_key=?, short_id=?, flow=? WHERE id=?`,
+		in.Port, in.Network, in.Security, in.SNI, in.Fingerprint,
+		in.PublicKey, in.ShortID, in.Flow, in.ID)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
 func (r *InboundRepo) Delete(id int64) error {
 	res, err := r.db.Exec(`DELETE FROM inbounds WHERE id=?`, id)
 	if err != nil {
