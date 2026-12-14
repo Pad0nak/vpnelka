@@ -138,7 +138,7 @@ func (h *Handlers) HandleUpdateForTest(ctx context.Context, u Update) { h.handle
 func (h *Handlers) sendTariffMenu(ctx context.Context, chatID, vpnUserID int64) {
 	tariffs, err := h.db.Tariffs.List(true)
 	if err != nil || len(tariffs) == 0 {
-		h.SendMessageE(ctx, chatID, "Тарифы временно недоступны, приходите позже", nil)
+		h.SendMessageE(ctx, chatID, "Тарифы заканчиваются? Уже чиним, зайдите через пару минут.", nil)
 		return
 	}
 	var rows [][]map[string]string
@@ -155,7 +155,7 @@ func (h *Handlers) sendTariffMenu(ctx context.Context, chatID, vpnUserID int64) 
 func (h *Handlers) sendMySubs(ctx context.Context, chatID, vpnUserID int64) {
 	subs, err := h.db.Subs.ListActive()
 	if err != nil {
-		h.SendMessageE(ctx, chatID, "Ошибка, попробуйте позже", nil)
+		h.SendMessageE(ctx, chatID, "Что-то сломалось на нашей стороне — уже разбираемся. Попробуйте ещё раз через минуту.", nil)
 		return
 	}
 	var mine []store.Subscription
@@ -174,7 +174,11 @@ func (h *Handlers) sendMySubs(ctx context.Context, chatID, vpnUserID int64) {
 		if days < 0 {
 			days = 0
 		}
-		fmt.Fprintf(&b, "• Подписка #%d — осталось %d дн. (до %s)\n", s.ID, days, s.ExpiresAt.Format("02.01.2006"))
+		if days <= 3 {
+			fmt.Fprintf(&b, "• Подписка #%d — ⚠️ осталось %d дн. (до %s), не забудьте продлить\n", s.ID, days, s.ExpiresAt.Format("02.01.2006"))
+		} else {
+			fmt.Fprintf(&b, "• Подписка #%d — осталось %d дн. (до %s)\n", s.ID, days, s.ExpiresAt.Format("02.01.2006"))
+		}
 	}
 	kb := map[string]any{"inline_keyboard": [][]map[string]string{
 		{{"text": "Продлить", "callback_data": "renew"}},
@@ -306,13 +310,13 @@ func (h *Handlers) NotifyFulfilled(vpnUserID, subID int64, grantedDays int) {
 	if s, serr := h.db.Subs.Get(subID); serr == nil {
 		renewed = s.ExpiresAt.After(time.Now().AddDate(0, 0, grantedDays).Add(time.Hour))
 	}
-	msg := h.subMessage(subID, renewed)
+	msg, kb := h.subMessage(subID, renewed)
 	if msg == "" {
 		return
 	}
 	for attempt := 0; attempt < 3; attempt++ {
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		err := h.bot.SendMessage(ctx, *vu.TelegramID, msg, nil)
+		err := h.bot.SendMessage(ctx, *vu.TelegramID, msg, kb)
 		cancel()
 		if err == nil {
 			return
@@ -334,23 +338,22 @@ func (h *Handlers) NotifyGrantFailed(orderID, vpnUserID int64, cause error) {
 	h.SendMessageE(ctx, h.adminChat, msg, nil)
 }
 
-// SubMessage — текст с подписочной ссылкой для юзера; "" если нечего выдать.
-func (h *Handlers) SubMessage(subID int64) string { return h.subMessage(subID, false) }
-
 // subMessage — текст выдачи; renewed=true → сообщение о продлении.
-func (h *Handlers) subMessage(subID int64, renewed bool) string {
+// Возвращает текст и клавиатуру (кнопка импорта в Happ).
+func (h *Handlers) subMessage(subID int64, renewed bool) (string, map[string]any) {
 	s, err := h.db.Subs.Get(subID)
 	if err != nil {
-		return ""
+		return "", nil
 	}
 	inb, err := h.db.Inbounds.Get(s.InboundID)
 	if err != nil {
-		return ""
+		return "", nil
 	}
 	node, err := h.db.Nodes.Get(inb.NodeID)
 	if err != nil || node.Host == "" {
-		return ""
+		return "", nil
 	}
+	vlessURL := links.FromInbound(s.UUID, node.Host, node.Name, inb).URL()
 	var b strings.Builder
 	if renewed {
 		fmt.Fprintf(&b, "✅ Подписка продлена до %s — спасибо!\n\n", s.ExpiresAt.Format("02.01.2006"))
@@ -359,9 +362,14 @@ func (h *Handlers) subMessage(subID int64, renewed bool) string {
 		fmt.Fprintf(&b, "✅ VPN активен до %s!\n\n", s.ExpiresAt.Format("02.01.2006"))
 		b.WriteString("Импортируйте в приложение (Happ, v2rayNG):\n\n")
 	}
-	b.WriteString(links.FromInbound(s.UUID, node.Host, node.Name, inb).URL() + "\n\n")
+	b.WriteString(vlessURL + "\n\n")
 	fmt.Fprintf(&b, "Или URL подписки: %s/s/%s", h.publicURL, s.UUID)
-	return b.String()
+	// Telegram не пускает happ:// в кнопки — ведём на страницу подписки
+	// (там QR для импорта с другого устройства).
+	kb := map[string]any{"inline_keyboard": [][]map[string]string{
+		{{"text": "QR и ссылки для других устройств", "url": h.publicURL + "/s/" + s.UUID}},
+	}}
+	return b.String(), kb
 }
 
 // rub — копейки → строка рублей.

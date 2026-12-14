@@ -104,3 +104,21 @@ func (r *SubscriptionRepo) ExpireNowForTest(id int64, at time.Time) error {
 	_, err := r.db.Exec(`UPDATE subscriptions SET expires_at=? WHERE id=?`, at.UTC().Format(time.RFC3339), id)
 	return err
 }
+
+// List — все юзеры (для админки).
+func (r *VpnUserRepo) List() ([]VpnUser, error) {
+	rows, err := r.db.Query(`SELECT ` + userCols + ` FROM vpn_users ORDER BY id`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []VpnUser
+	for rows.Next() {
+		u, err := scanUser(rows.Scan)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, *u)
+	}
+	return out, rows.Err()
+}

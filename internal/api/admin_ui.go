@@ -36,7 +36,7 @@ nav a{margin-right:1rem}
 {{range .Flash}}<p class="ok">{{.}}</p>{{end}}{{range .Errs}}<p class="bad">{{.}}</p>{{end}}
 {{if .Token}}
 {{if ne .RevenueTotal 0}}<p>Выручка: <b>{{printf "%.2f" (divf .RevenueTotal 100)}} ₽</b> за всё время · {{printf "%.2f" (divf .RevenueMonth 100)}} ₽ за 30 дней</p>{{end}}
-<nav><a href="/admin">Тарифы</a><a href="/admin?tab=orders">Заказы</a><a href="/admin?tab=subs">Подписки</a><a href="/admin?tab=nodes">Ноды</a><a href="/admin?tab=inbounds">Инбаунды</a></nav>
+<nav><a href="/admin">Тарифы</a><a href="/admin?tab=orders">Заказы</a><a href="/admin?tab=subs">Подписки</a><a href="/admin?tab=users">Юзеры</a><a href="/admin?tab=nodes">Ноды</a><a href="/admin?tab=inbounds">Инбаунды</a></nav>
 {{if eq .Tab "orders"}}<h2>Заказы</h2>
 <table><tr><th>ID</th><th>Юзер</th><th>Тариф</th><th>Сумма</th><th>Статус</th><th>Создан</th><th></th></tr>
 {{range .Orders}}<tr><td>{{.ID}}</td><td>{{.VpnUserID}}</td><td>{{.TariffID}}</td><td>{{printf "%.2f" (divf .AmountKop 100)}} ₽</td>
@@ -55,6 +55,11 @@ nav a{margin-right:1rem}
 <input name="days" type="number" placeholder="Дней" required size="6">
 <input name="limit_gb" type="number" step="0.1" placeholder="Лимит ГБ (пусто=∞)" size="12">
 <button>Выдать</button></form>{{end}}
+{{if eq .Tab "users"}}<h2>Юзеры</h2>
+<table><tr><th>ID</th><th>Telegram</th><th>Заметка</th><th>Карта</th><th>Автоплатёж</th></tr>
+{{range .Users}}<tr><td>{{.ID}}</td><td>{{if .TelegramID}}{{.TelegramID}}{{else}}—{{end}}</td><td>{{.Note}}</td>
+<td>{{if .PaymentTitle}}{{.PaymentTitle}}{{else}}—{{end}}</td>
+<td>{{if .PaymentMethodID}}{{if .Autopay}}вкл{{else}}выкл{{end}}{{else}}—{{end}}</td></tr>{{end}}</table>{{end}}
 {{if eq .Tab "nodes"}}<h2>Ноды</h2>
 <table><tr><th>ID</th><th>Имя</th><th>API</th><th>Хост</th><th>Заметка</th><th></th></tr>
 {{range .Nodes}}<tr><td>{{.ID}}</td><td>{{.Name}}</td><td>{{.APIAddr}}</td><td>{{.Host}}</td><td>{{.Remark}}</td>
@@ -126,6 +131,7 @@ type adminData struct {
 	Nodes    []store.Node
 	Inbounds []store.Inbound
 	Tariffs  []store.Tariff
+	Users    []store.VpnUser
 }
 
 func (a *API) RegisterAdmin(mux *http.ServeMux) {
@@ -176,7 +182,7 @@ func (a *API) adminPage(w http.ResponseWriter, r *http.Request) {
 	}
 	tab := r.URL.Query().Get("tab")
 	switch tab {
-	case "", "orders", "subs", "nodes", "inbounds":
+	case "", "orders", "subs", "nodes", "inbounds", "users":
 	default:
 		tab = ""
 	}
@@ -202,6 +208,9 @@ func (a *API) renderAdmin(w http.ResponseWriter, tok, tab string, flash, errs []
 	}
 	if tariffs, err := a.db.Tariffs.List(false); err == nil {
 		d.Tariffs = tariffs
+	}
+	if users, err := a.db.Users.List(); err == nil {
+		d.Users = users
 	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	adminTmpl.Execute(w, d)

@@ -9,6 +9,7 @@ import (
 
 	"github.com/pad0nak/vpnelka/internal/links"
 	"github.com/pad0nak/vpnelka/internal/store"
+	"github.com/skip2/go-qrcode"
 )
 
 // SubPage — публичная страница подписки: GET /s/{uuid}.
@@ -25,6 +26,7 @@ func NewSubPage(db *store.DB, publicURL string) *SubPage {
 
 func (sp *SubPage) Register(mux *http.ServeMux) {
 	mux.Handle("GET /s/{uuid}", http.HandlerFunc(sp.serve))
+	mux.Handle("GET /s/{uuid}/qr", http.HandlerFunc(sp.serveQR))
 }
 
 func (sp *SubPage) serve(w http.ResponseWriter, r *http.Request) {
@@ -88,6 +90,59 @@ func (sp *SubPage) serve(w http.ResponseWriter, r *http.Request) {
 	_, _ = w.Write([]byte(links.Subscription([]string{url})))
 }
 
+// serveQR — PNG QR-код с vless-ссылкой подписки (импорт в приложение с камеры
+// второго устройства или со страницы).
+func (sp *SubPage) serveQR(w http.ResponseWriter, r *http.Request) {
+	url, code := sp.subURL(r.PathValue("uuid"))
+	if url == "" {
+		writeMsgPage(w, code, "Ссылка не найдена",
+			"Проверьте, что ссылка скопирована целиком.")
+		return
+	}
+	png, err := qrcode.Encode(url, qrcode.Medium, 256)
+	if err != nil {
+		http.Error(w, "qr", http.StatusInternalServerError)
+		return
+	}
+	w.Header().Set("Content-Type", "image/png")
+	w.Header().Set("Cache-Control", "public, max-age=3600")
+	_, _ = w.Write(png)
+}
+
+// subURL — vless-ссылка активной подписки и HTTP-код ошибки, если не активна.
+func (sp *SubPage) subURL(uuid string) (string, int) {
+	var inboundID int64
+	var active int
+	var expiresStr string
+	err := sp.db.QueryRow(`SELECT inbound_id, active, expires_at FROM subscriptions WHERE uuid=?`, uuid).
+		Scan(&inboundID, &active, &expiresStr)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", http.StatusNotFound
+	}
+	if err != nil {
+		return "", http.StatusInternalServerError
+	}
+	expires, perr := parseDBTimeStr(expiresStr)
+	if perr != nil {
+		return "", http.StatusInternalServerError
+	}
+	if active == 0 || expires.Before(time.Now()) {
+		return "", http.StatusGone
+	}
+	inb, err := sp.db.Inbounds.Get(inboundID)
+	if err != nil {
+		return "", http.StatusInternalServerError
+	}
+	node, err := sp.db.Nodes.Get(inb.NodeID)
+	if err != nil || node.Host == "" {
+		return "", http.StatusServiceUnavailable
+	}
+	if inb.Security == store.SecReality && !links.RealityLinkOK(inb) {
+		return "", http.StatusServiceUnavailable
+	}
+	return links.FromInbound(uuid, node.Host, node.Name+" — VPNelka", inb).URL(), http.StatusOK
+}
+
 func parseDBTimeStr(s string) (time.Time, error) {
 	if t, err := time.Parse(time.RFC3339, s); err == nil {
 		return t, nil
@@ -106,6 +161,9 @@ code{background:#f2f2f2;padding:.15rem .4rem;border-radius:.3rem;word-break:brea
 <p><code>` + url + `</code></p>
 <p>Либо добавьте <b>URL подписки</b> (обновляется автоматически при продлении):</p>
 <p><code>` + subURL + `</code></p>
+<p>Или отсканируйте QR-код другим устройством:</p>
+<img src="` + subURL + `/qr" alt="QR-код" width="256" height="256"
+     style="border:1px solid #ddd;border-radius:.5rem;padding:.5rem">
 </body></html>`
 	_, _ = w.Write([]byte(page))
 }

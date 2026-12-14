@@ -38,6 +38,7 @@ func setupAPI(t *testing.T) *httptest.Server {
 	a := New(db, bill, vpnMgr, "secret-tok")
 	a.Register(mux)
 	a.RegisterAdmin(mux)
+	NewSubPage(db, "").Register(mux)
 	srv := httptest.NewServer(mux)
 	t.Cleanup(srv.Close)
 	return srv
@@ -300,5 +301,62 @@ func TestAdminGrantAndStopAndRevenue(t *testing.T) {
 	code, body = req(t, c, http.MethodGet, srv.URL+"/api/subscriptions", tok, nil)
 	if code != 200 || strings.Contains(string(body), `"active":true`) {
 		t.Fatalf("sub must be stopped, got %d %s", code, body)
+	}
+}
+
+func TestAdminUsersTabAndQR(t *testing.T) {
+	srv := setupAPI(t)
+	c := srv.Client()
+	jar, _ := cookiejar.New(nil)
+	c2 := &http.Client{Jar: jar}
+	if _, err := c2.PostForm(srv.URL+"/admin/login", url.Values{"token": {"secret-tok"}}); err != nil {
+		t.Fatal(err)
+	}
+	// вкладка юзеров рендерится с заметкой
+	resp3, err := c2.Get(srv.URL + "/admin?tab=users")
+	if err != nil {
+		t.Fatal(err)
+	}
+	body3, _ := io.ReadAll(resp3.Body)
+	resp3.Body.Close()
+	if resp3.StatusCode != 200 || !strings.Contains(string(body3), "Юзеры") {
+		t.Fatalf("users tab: %d", resp3.StatusCode)
+	}
+	// QR-эндпоинт: несуществующий uuid → 404
+	if code, _ := req(t, c, http.MethodGet, srv.URL+"/s/no-such-uuid/qr", "", nil); code != http.StatusNotFound {
+		t.Fatalf("qr missing uuid: %d", code)
+	}
+	// активная подписка → PNG
+	node := store.Node{Name: "n", APIAddr: "127.0.0.1:1", Host: "vpn.example.ru"}
+	if code, _ := req(t, c, http.MethodPost, srv.URL+"/api/nodes", "secret-tok", node); code != 201 {
+		t.Fatal("node")
+	}
+	if code, _ := req(t, c, http.MethodPost, srv.URL+"/api/inbounds", "secret-tok",
+		store.Inbound{NodeID: 1, Tag: "vless-in", Port: 443, Protocol: "vless"}); code != 201 {
+		t.Fatal("inbound")
+	}
+	// юзер + подписка через ручную выдачу
+	resp2, err := c2.PostForm(srv.URL+"/admin/grant",
+		url.Values{"note": {"qr-user"}, "inbound_id": {"1"}, "days": {"30"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp2.Body.Close()
+	code, body := req(t, c, http.MethodGet, srv.URL+"/api/subscriptions", "secret-tok", nil)
+	if code != 200 || len(body) == 0 {
+		t.Fatal("no subs")
+	}
+	var subs []store.Subscription
+	_ = json.Unmarshal(body, &subs)
+	if len(subs) == 0 {
+		t.Fatal("grant must create a sub")
+	}
+	resp, err := c.Get(srv.URL + "/s/" + subs[0].UUID + "/qr")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != 200 || resp.Header.Get("Content-Type") != "image/png" {
+		t.Fatalf("qr: %d %s", resp.StatusCode, resp.Header.Get("Content-Type"))
 	}
 }
