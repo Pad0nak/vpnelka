@@ -6,6 +6,7 @@ import (
 	"html/template"
 	"net/http"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/pad0nak/vpnelka/internal/store"
@@ -34,6 +35,7 @@ nav a{margin-right:1rem}
 <p>{{if .Token}}<span class="ok">Авторизован</span> · <form class="inline" method="post" action="/admin/logout"><button>Выйти</button></form>{{else}}<span class="bad">Не авторизован</span>{{end}}</p>
 {{range .Flash}}<p class="ok">{{.}}</p>{{end}}{{range .Errs}}<p class="bad">{{.}}</p>{{end}}
 {{if .Token}}
+{{if ne .RevenueTotal 0}}<p>Выручка: <b>{{printf "%.2f" (divf .RevenueTotal 100)}} ₽</b> за всё время · {{printf "%.2f" (divf .RevenueMonth 100)}} ₽ за 30 дней</p>{{end}}
 <nav><a href="/admin">Тарифы</a><a href="/admin?tab=orders">Заказы</a><a href="/admin?tab=subs">Подписки</a><a href="/admin?tab=nodes">Ноды</a><a href="/admin?tab=inbounds">Инбаунды</a></nav>
 {{if eq .Tab "orders"}}<h2>Заказы</h2>
 <table><tr><th>ID</th><th>Юзер</th><th>Тариф</th><th>Сумма</th><th>Статус</th><th>Создан</th><th></th></tr>
@@ -41,9 +43,17 @@ nav a{margin-right:1rem}
 <td>{{.Status}}</td><td>{{.CreatedAt.Format "02.01 15:04"}}</td>
 <td>{{if eq .Status "pending"}}<form class="inline" method="post" action="/admin/orders/{{.ID}}/confirm"><button>Подтвердить оплату</button></form>{{end}}</td></tr>{{end}}</table>{{end}}
 {{if eq .Tab "subs"}}<h2>Подписки</h2>
-<table><tr><th>ID</th><th>Юзер</th><th>Инбаунд</th><th>UUID</th><th>Активна</th><th>До</th><th>Трафик</th></tr>
+<table><tr><th>ID</th><th>Юзер</th><th>Инбаунд</th><th>UUID</th><th>Ссылка</th><th>Активна</th><th>До</th><th>Трафик</th><th></th></tr>
 {{range .Subs}}<tr><td>{{.ID}}</td><td>{{.VpnUserID}}</td><td>{{.InboundID}}</td><td style="font-size:.75rem">{{.UUID}}</td><td><a href="/s/{{.UUID}}" target="_blank">ссылка</a></td>
-<td>{{if .Active}}✅{{else}}❌{{end}}</td><td>{{.ExpiresAt.Format "02.01.2006"}}</td><td>{{traffic .TrafficUsed}}</td></tr>{{end}}</table>{{end}}
+<td>{{if .Active}}✅{{else}}❌{{end}}</td><td>{{.ExpiresAt.Format "02.01.2006"}}</td><td>{{traffic .TrafficUsed}}</td>
+<td>{{if .Active}}<form class="inline" method="post" action="/admin/subscriptions/{{.ID}}/stop"><button>Стоп</button></form>{{end}}</td></tr>{{end}}</table>
+<h3>Выдать подписку вручную</h3>
+<form method="post" action="/admin/grant">
+<input name="note" placeholder="Имя/заметка юзера" required>
+<select name="inbound_id">{{range .Inbounds}}<option value="{{.ID}}">инбаунд {{.ID}} — {{.Tag}} ({{.Security}})</option>{{end}}</select>
+<input name="days" type="number" placeholder="Дней" required size="6">
+<input name="limit_gb" type="number" step="0.1" placeholder="Лимит ГБ (пусто=∞)" size="12">
+<button>Выдать</button></form>{{end}}
 {{if eq .Tab "nodes"}}<h2>Ноды</h2>
 <table><tr><th>ID</th><th>Имя</th><th>API</th><th>Хост</th><th>Заметка</th></tr>
 {{range .Nodes}}<tr><td>{{.ID}}</td><td>{{.Name}}</td><td>{{.APIAddr}}</td><td>{{.Host}}</td><td>{{.Remark}}</td></tr>{{end}}</table>
@@ -96,7 +106,9 @@ var adminFuncs = template.FuncMap{
 }
 
 type adminData struct {
-	Token    bool
+	Token        bool
+	RevenueTotal int64
+	RevenueMonth int64
 	Tab      string
 	Flash    []string
 	Errs     []string
@@ -114,6 +126,8 @@ func (a *API) RegisterAdmin(mux *http.ServeMux) {
 	mux.HandleFunc("POST /admin/orders/{id}/confirm", a.adminConfirm)
 	mux.HandleFunc("POST /admin/tariffs", a.adminCreateTariff)
 	mux.HandleFunc("POST /admin/inbounds", a.adminCreateInbound)
+	mux.HandleFunc("POST /admin/subscriptions/{id}/stop", a.adminStopSub)
+	mux.HandleFunc("POST /admin/grant", a.adminGrant)
 }
 
 func (a *API) adminToken(r *http.Request) string {
@@ -160,6 +174,9 @@ func (a *API) adminPage(w http.ResponseWriter, r *http.Request) {
 
 func (a *API) renderAdmin(w http.ResponseWriter, tok, tab string, flash, errs []string) {
 	d := adminData{Token: tok != "", Tab: tab, Flash: flash, Errs: errs}
+	if total, month, err := a.db.Orders.Revenue(time.Now().AddDate(0, 0, -30)); err == nil {
+		d.RevenueTotal, d.RevenueMonth = total, month
+	}
 	if orders, err := a.db.Orders.List(); err == nil {
 		d.Orders = orders
 	}
@@ -270,4 +287,59 @@ func (a *API) adminSession(r *http.Request, w http.ResponseWriter) bool {
 		return false
 	}
 	return true
+}
+
+// adminStopSub — кнопка «Стоп»: деактивировать подписку и снять юзера с ноды.
+func (a *API) adminStopSub(w http.ResponseWriter, r *http.Request) {
+	if !a.adminSession(r, w) {
+		return
+	}
+	id, err := pathID(r)
+	if err != nil {
+		http.Error(w, "bad id", http.StatusBadRequest)
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
+	defer cancel()
+	if err := a.vpn.Stop(ctx, id); err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	http.Redirect(w, r, "/admin?tab=subs", http.StatusSeeOther)
+}
+
+// adminGrant — выдать подписку вручную (без бота): юзер создаётся по заметке.
+func (a *API) adminGrant(w http.ResponseWriter, r *http.Request) {
+	if !a.adminSession(r, w) {
+		return
+	}
+	note := strings.TrimSpace(r.FormValue("note"))
+	inboundID, err1 := strconv.ParseInt(r.FormValue("inbound_id"), 10, 64)
+	days, err2 := strconv.Atoi(r.FormValue("days"))
+	if note == "" || err1 != nil || err2 != nil || days <= 0 {
+		http.Error(w, "bad form values", http.StatusBadRequest)
+		return
+	}
+	var limit *int64
+	if gb := r.FormValue("limit_gb"); gb != "" {
+		f, err := strconv.ParseFloat(gb, 64)
+		if err != nil || f <= 0 {
+			http.Error(w, "bad limit", http.StatusBadRequest)
+			return
+		}
+		l := int64(f * (1 << 30))
+		limit = &l
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
+	defer cancel()
+	vuID, err := a.db.Users.Create(&store.VpnUser{Note: note})
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	if _, err := a.vpn.Activate(ctx, vuID, inboundID, days, limit); err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	http.Redirect(w, r, "/admin?tab=subs", http.StatusSeeOther)
 }

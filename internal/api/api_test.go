@@ -204,3 +204,58 @@ func TestAdminUI(t *testing.T) {
 		t.Fatalf("tariff from UI form must be created: %d %s", code, body)
 	}
 }
+
+func TestAdminGrantAndStopAndRevenue(t *testing.T) {
+	srv := setupAPI(t)
+	c := srv.Client()
+	const tok = "secret-tok"
+
+	// тариф + нода с host + инбаунд
+	if code, _ := req(t, c, http.MethodPost, srv.URL+"/api/tariffs", tok,
+		store.Tariff{Name: "t", Days: 30, PriceKop: 15000, Active: true}); code != 201 {
+		t.Fatal("tariff")
+	}
+	if code, _ := req(t, c, http.MethodPost, srv.URL+"/api/nodes", tok,
+		store.Node{Name: "n1", APIAddr: "127.0.0.1:10085", Host: "vpn.example.ru"}); code != 201 {
+		t.Fatal("node")
+	}
+	if code, _ := req(t, c, http.MethodPost, srv.URL+"/api/inbounds", tok,
+		store.Inbound{NodeID: 1, Tag: "vless-in", Port: 443, Protocol: "vless"}); code != 201 {
+		t.Fatal("inbound")
+	}
+
+	jar, _ := cookiejar.New(nil)
+	c2 := &http.Client{Jar: jar}
+	if _, err := c2.PostForm(srv.URL+"/admin/login", url.Values{"token": {tok}}); err != nil {
+		t.Fatal(err)
+	}
+
+	// выдача вручную
+	resp, err := c2.PostForm(srv.URL+"/admin/grant",
+		url.Values{"note": {"Иван"}, "inbound_id": {"1"}, "days": {"30"}, "limit_gb": {"10"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if got := resp.Request.URL.Query().Get("tab"); got != "subs" {
+		t.Fatalf("grant must land on subs tab, got %q", resp.Request.URL)
+	}
+	code, body := req(t, c, http.MethodGet, srv.URL+"/api/subscriptions", tok, nil)
+	if code != 200 || !strings.Contains(string(body), `"traffic_limit_bytes":10737418240`) {
+		t.Fatalf("sub with 10GB limit expected, got %d %s", code, body)
+	}
+
+	// стоп подписки
+	resp, err = c2.PostForm(srv.URL+"/admin/subscriptions/1/stop", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if got := resp.Request.URL.Query().Get("tab"); got != "subs" {
+		t.Fatalf("stop must land on subs tab, got %q", resp.Request.URL)
+	}
+	code, body = req(t, c, http.MethodGet, srv.URL+"/api/subscriptions", tok, nil)
+	if code != 200 || strings.Contains(string(body), `"active":true`) {
+		t.Fatalf("sub must be stopped, got %d %s", code, body)
+	}
+}

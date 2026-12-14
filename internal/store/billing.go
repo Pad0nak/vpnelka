@@ -110,6 +110,17 @@ func (r *OrderRepo) Create(vpnUserID, tariffID int64, amountKop int64) (int64, e
 	return res.LastInsertId()
 }
 
+// Revenue — сумма оплаченных заказов (копейки) за всё время и за период.
+func (r *OrderRepo) Revenue(since time.Time) (totalKop, periodKop int64, err error) {
+	err = r.db.QueryRow(`SELECT COALESCE(SUM(amount_kop),0) FROM orders WHERE status=?`, OrderPaid).Scan(&totalKop)
+	if err != nil {
+		return 0, 0, err
+	}
+	err = r.db.QueryRow(`SELECT COALESCE(SUM(amount_kop),0) FROM orders WHERE status=? AND paid_at>=?`,
+		OrderPaid, since.UTC().Format(time.RFC3339)).Scan(&periodKop)
+	return totalKop, periodKop, err
+}
+
 // List — все заказы, новые сверху (для админки).
 func (r *OrderRepo) List() ([]Order, error) {
 	rows, err := r.db.Query(`SELECT id, vpn_user_id, tariff_id, status, amount_kop, created_at, paid_at
