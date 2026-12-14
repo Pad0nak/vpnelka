@@ -56,8 +56,16 @@ nav a{margin-right:1rem}
 <input name="limit_gb" type="number" step="0.1" placeholder="Лимит ГБ (пусто=∞)" size="12">
 <button>Выдать</button></form>{{end}}
 {{if eq .Tab "nodes"}}<h2>Ноды</h2>
-<table><tr><th>ID</th><th>Имя</th><th>API</th><th>Хост</th><th>Заметка</th></tr>
-{{range .Nodes}}<tr><td>{{.ID}}</td><td>{{.Name}}</td><td>{{.APIAddr}}</td><td>{{.Host}}</td><td>{{.Remark}}</td></tr>{{end}}</table>
+<table><tr><th>ID</th><th>Имя</th><th>API</th><th>Хост</th><th>Заметка</th><th></th></tr>
+{{range .Nodes}}<tr><td>{{.ID}}</td><td>{{.Name}}</td><td>{{.APIAddr}}</td><td>{{.Host}}</td><td>{{.Remark}}</td>
+<td><form class="inline" method="post" action="/admin/nodes/{{.ID}}/delete"><button>Удалить</button></form></td></tr>{{end}}</table>
+<h3>Новая нода</h3>
+<form method="post" action="/admin/nodes">
+<input name="name" placeholder="Имя (msk-1)" required>
+<input name="api_addr" placeholder="gRPC API 127.0.0.1:10085" required>
+<input name="host" placeholder="Публичный адрес для клиентов" required>
+<input name="remark" placeholder="Заметка">
+<button>Создать</button></form>
 {{end}}
 {{if eq .Tab "inbounds"}}<h2>Инбаунды</h2>
 <table><tr><th>ID</th><th>Нода</th><th>Тег</th><th>Порт</th><th>Транспорт</th><th>Транспортные параметры</th></tr>
@@ -129,6 +137,8 @@ func (a *API) RegisterAdmin(mux *http.ServeMux) {
 	mux.HandleFunc("POST /admin/inbounds", a.adminCreateInbound)
 	mux.HandleFunc("POST /admin/subscriptions/{id}/stop", a.adminStopSub)
 	mux.HandleFunc("POST /admin/grant", a.adminGrant)
+	mux.HandleFunc("POST /admin/nodes", a.adminCreateNode)
+	mux.HandleFunc("POST /admin/nodes/{id}/delete", a.adminDeleteNode)
 }
 
 func (a *API) adminToken(r *http.Request) string {
@@ -365,4 +375,43 @@ func (a *API) adminGrant(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	http.Redirect(w, r, "/admin?tab=subs", http.StatusSeeOther)
+}
+
+// adminCreateNode — добавление ноды формой.
+func (a *API) adminCreateNode(w http.ResponseWriter, r *http.Request) {
+	if !a.adminSession(r, w) {
+		return
+	}
+	n := &store.Node{
+		Name:    strings.TrimSpace(r.FormValue("name")),
+		APIAddr: strings.TrimSpace(r.FormValue("api_addr")),
+		Host:    strings.TrimSpace(r.FormValue("host")),
+		Remark:  r.FormValue("remark"),
+	}
+	if n.Name == "" || n.APIAddr == "" || n.Host == "" {
+		http.Error(w, "имя, API и публичный адрес обязательны", http.StatusBadRequest)
+		return
+	}
+	if _, err := a.db.Nodes.Create(n); err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	http.Redirect(w, r, "/admin?tab=nodes", http.StatusSeeOther)
+}
+
+// adminDeleteNode — удаление ноды (инбаунды уходят каскадом).
+func (a *API) adminDeleteNode(w http.ResponseWriter, r *http.Request) {
+	if !a.adminSession(r, w) {
+		return
+	}
+	id, err := pathID(r)
+	if err != nil {
+		http.Error(w, "bad id", http.StatusBadRequest)
+		return
+	}
+	if err := a.db.Nodes.Delete(id); err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	http.Redirect(w, r, "/admin?tab=nodes", http.StatusSeeOther)
 }

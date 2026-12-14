@@ -246,6 +246,25 @@ func TestAdminGrantAndStopAndRevenue(t *testing.T) {
 		t.Fatalf("sub with 10GB limit expected, got %d %s", code, body)
 	}
 
+	// нода создаётся и удаляется формой
+	resp, err = c2.PostForm(srv.URL+"/admin/nodes",
+		url.Values{"name": {"n2"}, "api_addr": {"127.0.0.1:10086"}, "host": {"vpn2.example.ru"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if got := resp.Request.URL.Query().Get("tab"); got != "nodes" {
+		t.Fatalf("node create must land on nodes tab, got %q", resp.Request.URL)
+	}
+	resp, err = c2.PostForm(srv.URL+"/admin/nodes/2/delete", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if code, body := req(t, c, http.MethodGet, srv.URL+"/api/nodes", tok, nil); code != 200 || strings.Contains(string(body), "vpn2.example.ru") {
+		t.Fatalf("node must be deleted: %s", body)
+	}
+
 	// продление существующего юзера той же формой: срок вырастает, новых юзеров нет
 	code, before := req(t, c, http.MethodGet, srv.URL+"/api/subscriptions", tok, nil)
 	if code != 200 {
