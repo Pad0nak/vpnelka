@@ -84,10 +84,11 @@ func TestSubPage(t *testing.T) {
 
 	// неизвестный uuid → 404
 	req4 := httptest.NewRequest(http.MethodGet, "/s/nope", nil)
+	req4.Header.Set("Accept", "text/html")
 	rec4 := httptest.NewRecorder()
 	mux.ServeHTTP(rec4, req4)
-	if rec4.Code != 404 {
-		t.Fatalf("unknown: %d", rec4.Code)
+	if rec4.Code != 404 || !strings.Contains(rec4.Body.String(), "не найдена") {
+		t.Fatalf("unknown: %d %q", rec4.Code, rec4.Body.String())
 	}
 }
 

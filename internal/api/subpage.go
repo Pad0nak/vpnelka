@@ -37,7 +37,8 @@ func (sp *SubPage) serve(w http.ResponseWriter, r *http.Request) {
 	err := sp.db.QueryRow(`SELECT id, vpn_user_id, inbound_id, active, expires_at FROM subscriptions WHERE uuid=?`, uuid).
 		Scan(&subID, &vpnUserID, &inboundID, &active, &expiresStr)
 	if errors.Is(err, sql.ErrNoRows) {
-		http.NotFound(w, r)
+		writeMsgPage(w, http.StatusNotFound, "Ссылка не найдена",
+			"Проверьте, что ссылка скопирована целиком. Если подписки нет — оформите её в Telegram-боте командой /start.")
 		return
 	}
 	if err != nil {
