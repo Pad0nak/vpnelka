@@ -110,6 +110,12 @@ func (r *OrderRepo) Create(vpnUserID, tariffID int64, amountKop int64) (int64, e
 	return res.LastInsertId()
 }
 
+// LastPaidByUser — последний оплаченный заказ юзера (основа для автосписания).
+func (r *OrderRepo) LastPaidByUser(vpnUserID int64) (*Order, error) {
+	return scanOrder(r.db.QueryRow(`SELECT id, vpn_user_id, tariff_id, status, amount_kop, created_at, paid_at
+		FROM orders WHERE vpn_user_id=? AND status=? ORDER BY id DESC LIMIT 1`, vpnUserID, OrderPaid).Scan)
+}
+
 // Revenue — сумма оплаченных заказов (копейки) за всё время и за период.
 func (r *OrderRepo) Revenue(since time.Time) (totalKop, periodKop int64, err error) {
 	err = r.db.QueryRow(`SELECT COALESCE(SUM(amount_kop),0) FROM orders WHERE status=?`, OrderPaid).Scan(&totalKop)

@@ -151,7 +151,7 @@ func (r *SubscriptionRepo) Extend(id int64, days int, now time.Time) error {
 		base = now
 	}
 	newExp := base.AddDate(0, 0, days)
-	res, err := r.db.Exec(`UPDATE subscriptions SET active=1, expires_at=? WHERE id=?`,
+	res, err := r.db.Exec(`UPDATE subscriptions SET active=1, autopay_attempt_at=NULL, expires_at=? WHERE id=?`,
 		newExp.UTC().Format(time.RFC3339), id)
 	if err != nil {
 		return err
@@ -275,5 +275,51 @@ func (r *SubscriptionRepo) ListExpiringSoon(now time.Time, within time.Duration)
 // MarkExpiryNotified помечает подписку как «напоминание отправлено».
 func (r *SubscriptionRepo) MarkExpiryNotified(id int64, at time.Time) error {
 	_, err := r.db.Exec(`UPDATE subscriptions SET expiry_notified_at=? WHERE id=?`, at.UTC().Format(time.RFC3339), id)
+	return err
+}
+
+// ListAutopayDue — активные подписки к автосписанию: истекают в пределах within,
+// у юзера есть сохранённый способ оплаты и включено автопродление,
+// попытки в этом цикле ещё не было.
+func (r *SubscriptionRepo) ListAutopayDue(now time.Time, within time.Duration) ([]Subscription, error) {
+	rows, err := r.db.Query(`SELECT s.id, s.vpn_user_id, s.inbound_id, s.uuid, s.active, s.expires_at,
+			s.traffic_limit_bytes, s.traffic_used_bytes
+		FROM subscriptions s JOIN vpn_users u ON u.id = s.vpn_user_id
+		WHERE s.active=1 AND s.autopay_attempt_at IS NULL
+			AND u.autopay=1 AND COALESCE(u.payment_method_id,'') <> ''
+			AND s.expires_at > ? AND s.expires_at <= ?
+		ORDER BY s.expires_at`, now.UTC().Format(time.RFC3339), now.Add(within).UTC().Format(time.RFC3339))
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []Subscription
+	for rows.Next() {
+		var s Subscription
+		var active int
+		var expires string
+		var lim sql.NullInt64
+		if err := rows.Scan(&s.ID, &s.VpnUserID, &s.InboundID, &s.UUID, &active, &expires, &lim, &s.TrafficUsed); err != nil {
+			return nil, err
+		}
+		s.Active = active != 0
+		s.TrafficLimit = nullableInt(lim)
+		if s.ExpiresAt, err = time.Parse(time.RFC3339, expires); err != nil {
+			return nil, err
+		}
+		out = append(out, s)
+	}
+	return out, rows.Err()
+}
+
+// MarkAutopayAttempt отмечает попытку автосписания (сбрасывается при продлении).
+func (r *SubscriptionRepo) MarkAutopayAttempt(id int64, at time.Time) error {
+	_, err := r.db.Exec(`UPDATE subscriptions SET autopay_attempt_at=? WHERE id=?`, at.UTC().Format(time.RFC3339), id)
+	return err
+}
+
+// ClearAutopayAttempt снимает отметку (после успешного продления).
+func (r *SubscriptionRepo) ClearAutopayAttempt(id int64) error {
+	_, err := r.db.Exec(`UPDATE subscriptions SET autopay_attempt_at=NULL WHERE id=?`, id)
 	return err
 }

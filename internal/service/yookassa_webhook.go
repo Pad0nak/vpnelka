@@ -77,5 +77,7 @@ func (h *YooKassaWebhook) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "internal", http.StatusInternalServerError)
 		return
 	}
+	// Запоминаем способ оплаты для автопродления (если ЮKassa его сохранила).
+	h.bill.SaveUserPaymentMethod(ctx, h.client.PaymentMethod, body.Object.ID)
 	w.WriteHeader(http.StatusOK)
 }

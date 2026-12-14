@@ -10,10 +10,13 @@ import (
 
 // VpnUser — клиент VPN-сервиса.
 type VpnUser struct {
-	ID         int64   `json:"id"`
-	TelegramID *int64  `json:"telegram_id"`
-	Email      *string `json:"email"`
-	Note       string  `json:"note"`
+	ID              int64   `json:"id"`
+	TelegramID      *int64  `json:"telegram_id"`
+	Email           *string `json:"email"`
+	Note            string  `json:"note"`
+	PaymentMethodID string  `json:"-"`     // сохранённый способ оплаты ЮKassa
+	PaymentTitle    string  `json:"-"`     // маска карты для показа
+	Autopay         bool    `json:"autopay"`
 }
 
 type VpnUserRepo struct{ db *sql.DB }
@@ -29,30 +32,41 @@ func (r *VpnUserRepo) Create(u *VpnUser) (int64, error) {
 	return res.LastInsertId()
 }
 
-func (r *VpnUserRepo) Get(id int64) (*VpnUser, error) {
+const userCols = `id, telegram_id, email, note, COALESCE(payment_method_id,''), COALESCE(payment_title,''), autopay`
+
+func scanUser(scan func(dest ...any) error) (*VpnUser, error) {
 	var u VpnUser
-	err := r.db.QueryRow(`SELECT id, telegram_id, email, note FROM vpn_users WHERE id=?`, id).
-		Scan(&u.ID, &u.TelegramID, &u.Email, &u.Note)
+	var autopay int
+	err := scan(&u.ID, &u.TelegramID, &u.Email, &u.Note, &u.PaymentMethodID, &u.PaymentTitle, &autopay)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrNotFound
 	}
 	if err != nil {
 		return nil, err
 	}
+	u.Autopay = autopay != 0
 	return &u, nil
 }
 
+func (r *VpnUserRepo) Get(id int64) (*VpnUser, error) {
+	return scanUser(r.db.QueryRow(`SELECT `+userCols+` FROM vpn_users WHERE id=?`, id).Scan)
+}
+
 func (r *VpnUserRepo) GetByTelegramID(tid int64) (*VpnUser, error) {
-	var u VpnUser
-	err := r.db.QueryRow(`SELECT id, telegram_id, email, note FROM vpn_users WHERE telegram_id=?`, tid).
-		Scan(&u.ID, &u.TelegramID, &u.Email, &u.Note)
-	if errors.Is(err, sql.ErrNoRows) {
-		return nil, ErrNotFound
-	}
-	if err != nil {
-		return nil, err
-	}
-	return &u, nil
+	return scanUser(r.db.QueryRow(`SELECT `+userCols+` FROM vpn_users WHERE telegram_id=?`, tid).Scan)
+}
+
+// SetPaymentMethod запоминает сохранённый способ оплаты (для автосписаний).
+func (r *VpnUserRepo) SetPaymentMethod(id int64, methodID, title string) error {
+	_, err := r.db.Exec(`UPDATE vpn_users SET payment_method_id=?, payment_title=? WHERE id=?`,
+		methodID, title, id)
+	return err
+}
+
+// SetAutopay включает/выключает автопродление.
+func (r *VpnUserRepo) SetAutopay(id int64, on bool) error {
+	_, err := r.db.Exec(`UPDATE vpn_users SET autopay=? WHERE id=?`, b2i(on), id)
+	return err
 }
 
 // NewUUID генерирует UUIDv4 для клиента VLESS.

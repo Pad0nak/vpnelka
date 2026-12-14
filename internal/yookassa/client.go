@@ -38,22 +38,82 @@ func (c *Client) SetBase(b string) { c.base = b }
 // Idempotence-Key генерируется из description+суммы+времени — для повторных
 // вызовов того же заказа ключ должен быть стабильным, поэтому передаётся снаружи.
 func (c *Client) CreatePayment(ctx context.Context, idempotenceKey string, amountKop int64, description, returnUrl string) (id, confirmURL string, err error) {
+	r, err := c.CreatePaymentSaved(ctx, idempotenceKey, amountKop, description, returnUrl, true)
+	if err != nil {
+		return "", "", err
+	}
+	return r.ID, r.ConfirmURL, nil
+}
+
+// PaymentResult — созданный платёж: ID и (для редирект-сценария) ссылка на оплату.
+type PaymentResult struct {
+	ID         string
+	ConfirmURL string
+}
+
+// CreatePaymentSaved создаёт платёж, при save=true просит ЮKassa сохранить
+// способ оплаты для будущих автосписаний.
+func (c *Client) CreatePaymentSaved(ctx context.Context, idempotenceKey string, amountKop int64, description, returnUrl string, save bool) (*PaymentResult, error) {
 	body := map[string]any{
 		"amount":       amountJSON(amountKop),
 		"capture":      true,
 		"description":  description,
 		"confirmation": map[string]any{"type": "redirect", "return_url": returnUrl},
 	}
+	if save {
+		body["save_payment_method"] = true
+	}
 	var resp struct {
-		ID           string `json:"id"`
+		ID            string `json:"id"`
+		PaymentMethod struct {
+			ID    string `json:"id"`
+			Saved bool   `json:"saved"`
+			Title string `json:"title"`
+		} `json:"payment_method"`
 		Confirmation struct {
 			ConfirmationURL string `json:"confirmation_url"`
 		} `json:"confirmation"`
 	}
 	if err := c.do(ctx, http.MethodPost, "/payments", idempotenceKey, body, &resp); err != nil {
+		return nil, err
+	}
+	return &PaymentResult{ID: resp.ID, ConfirmURL: resp.Confirmation.ConfirmationURL}, nil
+}
+
+// CreateRecurrentPayment списывает деньги сохранённым способом оплаты
+// (без редиректа). capture=true — списание сразу.
+func (c *Client) CreateRecurrentPayment(ctx context.Context, idempotenceKey string, amountKop int64, description, paymentMethodID string) (id string, err error) {
+	body := map[string]any{
+		"amount":            amountJSON(amountKop),
+		"capture":           true,
+		"description":       description,
+		"payment_method_id": paymentMethodID,
+	}
+	var resp struct {
+		ID string `json:"id"`
+	}
+	if err := c.do(ctx, http.MethodPost, "/payments", idempotenceKey, body, &resp); err != nil {
+		return "", err
+	}
+	return resp.ID, nil
+}
+
+// PaymentMethod возвращает сохранённый способ оплаты и его маску для показа.
+func (c *Client) PaymentMethod(ctx context.Context, paymentID string) (methodID, title string, err error) {
+	var resp struct {
+		PaymentMethod struct {
+			ID    string `json:"id"`
+			Saved bool   `json:"saved"`
+			Title string `json:"title"`
+		} `json:"payment_method"`
+	}
+	if err := c.do(ctx, http.MethodGet, "/payments/"+paymentID, "", nil, &resp); err != nil {
 		return "", "", err
 	}
-	return resp.ID, resp.Confirmation.ConfirmationURL, nil
+	if !resp.PaymentMethod.Saved || resp.PaymentMethod.ID == "" {
+		return "", "", nil
+	}
+	return resp.PaymentMethod.ID, resp.PaymentMethod.Title, nil
 }
 
 // GetPaymentStatus возвращает актуальный статус платежа по его ID.

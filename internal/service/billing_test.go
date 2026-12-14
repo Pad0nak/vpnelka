@@ -2,7 +2,9 @@ package service
 
 import (
 	"context"
+	"database/sql"
 	"errors"
+	"fmt"
 	"testing"
 	"time"
 
@@ -141,4 +143,119 @@ func itoa(v int64) string {
 		buf[i] = '-'
 	}
 	return string(buf[i:])
+}
+
+func TestAutopayDueChargesAndExtends(t *testing.T) {
+	b, _, _ := setupBilling(t)
+	ctx := context.Background()
+
+	userID, _ := b.db.Users.Create(&store.VpnUser{Note: "auto"})
+	b.db.Users.SetPaymentMethod(userID, "pm-1", "Visa ••4444")
+	orderID, _ := b.CreateOrder(userID, 1)
+	b.db.Payments.Create(orderID, "yookassa", "pay-1")
+	if err := b.ConfirmByProvider(ctx, "yookassa", "pay-1", time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	sub, _ := b.db.Subs.GetActiveByUserInbound(userID, 1)
+	// подписка истекает через 12 часов — попадает в окно 24ч
+	b.db.Exec(`UPDATE subscriptions SET expires_at=? WHERE id=?`, time.Now().Add(12*time.Hour).UTC().Format(time.RFC3339), sub.ID)
+
+	var charged int
+	b.Pay = func(_ context.Context, key string, kop int64, desc, method string) (string, error) {
+		charged++
+		if method != "pm-1" || kop != 20000 {
+			t.Errorf("charge %d %s", kop, method)
+		}
+		return "pay-auto-" + key, nil
+	}
+
+	// первое списание
+	n, err := b.AutopayDue(ctx, 24*time.Hour)
+	if err != nil || n != 1 {
+		t.Fatalf("first run: n=%d err=%v", n, err)
+	}
+	// подписка продлена на полный срок
+	sub2, _ := b.db.Subs.Get(sub.ID)
+	if sub2.ExpiresAt.Before(time.Now().Add(29 * 24 * time.Hour)) {
+		t.Fatalf("must be extended: %v", sub2.ExpiresAt)
+	}
+	// отметка попытки снята после продления
+	if a := autopayAttempt(t, b, sub.ID); a {
+		t.Fatal("attempt must be cleared after extension")
+	}
+	// повторный тик в том же окне: срок уже далёк → списаний нет
+	if n, _ = b.AutopayDue(ctx, 24*time.Hour); n != 0 || charged != 1 {
+		t.Fatalf("second run must be no-op: n=%d charged=%d", n, charged)
+	}
+
+	// заказ подтверждён: создан новый оплаченный заказ
+	orders, _ := b.db.Orders.List()
+	if len(orders) != 2 {
+		t.Fatalf("must have 2 orders, got %d", len(orders))
+	}
+}
+
+func TestAutopaySkipsNoMethodAndFailedCharge(t *testing.T) {
+	b, m, _ := setupBilling(t)
+	ctx := context.Background()
+
+	// юзер без method: пропускается, отметка не ставится
+	u1, _ := b.db.Users.Create(&store.VpnUser{Note: "no-method"})
+	_, err := m.Activate(ctx, u1, 1, 30, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sub1, _ := b.db.Subs.GetActiveByUserInbound(u1, 1)
+	b.db.Exec(`UPDATE subscriptions SET expires_at=? WHERE id=?`, time.Now().Add(12*time.Hour).UTC().Format(time.RFC3339), sub1.ID)
+
+	// юзер с method и оплаченным заказом (база для автосписания), но списание падает
+	u2, _ := b.db.Users.Create(&store.VpnUser{Note: "fail-charge"})
+	b.db.Users.SetPaymentMethod(u2, "pm-2", "MC ••2211")
+	o2, _ := b.CreateOrder(u2, 1)
+	b.db.Payments.Create(o2, "yookassa", "pay-u2")
+	if err := b.ConfirmByProvider(ctx, "yookassa", "pay-u2", time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	sub2, _ := b.db.Subs.GetActiveByUserInbound(u2, 1)
+	b.db.Exec(`UPDATE subscriptions SET expires_at=? WHERE id=?`, time.Now().Add(12*time.Hour).UTC().Format(time.RFC3339), sub2.ID)
+
+	var failed int64
+	b.OnAutopayFailed = func(vpnUserID, subID int64, cause error) { failed++ }
+	b.Pay = func(_ context.Context, key string, kop int64, desc, method string) (string, error) {
+		return "", fmt.Errorf("insufficient funds")
+	}
+
+	n, err := b.AutopayDue(ctx, 24*time.Hour)
+	if err != nil || n != 0 {
+		t.Fatalf("n=%d err=%v", n, err)
+	}
+	// уведомление асинхронное
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) && failed == 0 {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if failed != 1 {
+		t.Fatalf("OnAutopayFailed must fire once, got %d", failed)
+	}
+	// у упавшей попытка снята → следующий тик повторит
+	if a := autopayAttempt(t, b, sub2.ID); a {
+		t.Fatal("failed charge must clear attempt")
+	}
+	// подписки остались активны
+	for _, s := range []int64{sub1.ID, sub2.ID} {
+		sx, _ := b.db.Subs.Get(s)
+		if !sx.Active {
+			t.Fatalf("sub %d must stay active", s)
+		}
+	}
+}
+
+// autopayAttempt — стоит ли отметка попытки автосписания у подписки.
+func autopayAttempt(t *testing.T, b *Billing, subID int64) bool {
+	t.Helper()
+	var ap sql.NullString
+	if err := b.db.QueryRow(`SELECT autopay_attempt_at FROM subscriptions WHERE id=?`, subID).Scan(&ap); err != nil {
+		t.Fatal(err)
+	}
+	return ap.Valid
 }

@@ -21,6 +21,11 @@ type Billing struct {
 	// OnGrantFailed вызывается, если заказ оплачен, но подписка не выдана
 	// (застрявший платёж). nil — только лог.
 	OnGrantFailed func(orderID, vpnUserID int64, cause error)
+	// Pay — создание списания сохранённым методом (nil — автопродление выключено).
+	// Возвращает ID платежа в провайдере.
+	Pay func(ctx context.Context, idempotenceKey string, amountKop int64, description, paymentMethodID string) (string, error)
+	// OnAutopayFailed — автосписание не удалось (юзеру/админу).
+	OnAutopayFailed func(vpnUserID, subID int64, cause error)
 }
 
 func NewBilling(db *store.DB, vpn *VpnManager, log *slog.Logger) *Billing {
@@ -124,4 +129,93 @@ func (b *Billing) grantTariff(ctx context.Context, vpnUserID, tariffID int64) er
 		return err
 	}
 	return b.vpn.ExtendOrCreate(ctx, vpnUserID, inb.ID, t.Days)
+}
+
+// AutopayDue проводит автосписания за подписки, истекающие в пределах within.
+// Успешное списание продлевает подписку; неуспех снимает отметку попытки,
+// чтобы повторить на следующем тике, и уведомляет.
+// Возвращает число успешных списаний.
+func (b *Billing) AutopayDue(ctx context.Context, within time.Duration) (int, error) {
+	if b.Pay == nil {
+		return 0, nil
+	}
+	subs, err := b.db.Subs.ListAutopayDue(time.Now(), within)
+	if err != nil {
+		return 0, err
+	}
+	done := 0
+	for _, s := range subs {
+		vu, err := b.db.Users.Get(s.VpnUserID)
+		if err != nil || vu.PaymentMethodID == "" {
+			continue
+		}
+		// тариф берём из последнего оплаченного заказа юзера
+		o, err := b.db.Orders.LastPaidByUser(s.VpnUserID)
+		if err != nil {
+			b.log.Warn("autopay: no paid order to base renewal on", "sub", s.ID, "err", err)
+			_ = b.db.Subs.MarkAutopayAttempt(s.ID, time.Now())
+			continue
+		}
+		t, err := b.db.Tariffs.Get(o.TariffID)
+		if err != nil {
+			continue
+		}
+		// отметка ставится до списания — защита от двойного списания
+		if err := b.db.Subs.MarkAutopayAttempt(s.ID, time.Now()); err != nil {
+			continue
+		}
+		orderID, err := b.db.Orders.Create(s.VpnUserID, o.TariffID, t.PriceKop)
+		if err != nil {
+			b.log.Warn("autopay: create order", "sub", s.ID, "err", err)
+			continue
+		}
+		payID, err := b.Pay(ctx, fmt.Sprintf("order-%d", orderID), t.PriceKop,
+			fmt.Sprintf("VPNelka — автопродление заказа #%d", orderID), vu.PaymentMethodID)
+		if err != nil {
+			b.log.Warn("autopay: charge failed", "sub", s.ID, "err", err)
+			_ = b.db.Subs.ClearAutopayAttempt(s.ID)
+			_ = b.db.Orders.SetStatus(orderID, store.OrderFailed)
+			if b.OnAutopayFailed != nil {
+				go b.OnAutopayFailed(s.VpnUserID, s.ID, err)
+			}
+			continue
+		}
+		internalPayID, err := b.db.Payments.Create(orderID, "yookassa", payID)
+		if err != nil {
+			b.log.Error("autopay: save payment", "order", orderID, "err", err)
+			continue
+		}
+		// автосписание проходит сразу (capture=true); статус всё равно перепроверяем
+		if err := b.ConfirmPayment(ctx, internalPayID, time.Now()); err != nil {
+			b.log.Warn("autopay: confirm failed", "sub", s.ID, "payment", payID, "err", err)
+			if b.OnAutopayFailed != nil {
+				go b.OnAutopayFailed(s.VpnUserID, s.ID, err)
+			}
+			continue
+		}
+		b.log.Info("autopay charged", "sub", s.ID, "order", orderID, "amount", t.PriceKop)
+		done++
+	}
+	return done, nil
+}
+
+// SaveUserPaymentMethod запоминает сохранённый способ оплаты из платежа.
+func (b *Billing) SaveUserPaymentMethod(ctx context.Context, fetch func(context.Context, string) (string, string, error), paymentID string) {
+	p, err := b.db.Payments.GetByProvider("yookassa", paymentID)
+	if err != nil {
+		return
+	}
+	id, title, err := fetch(ctx, paymentID)
+	if err != nil || id == "" {
+		return
+	}
+	o, err := b.db.Orders.Get(p.OrderID)
+	if err != nil {
+		return
+	}
+	if err := b.db.Users.SetPaymentMethod(o.VpnUserID, id, title); err != nil {
+		b.log.Warn("save payment method", "user", o.VpnUserID, "err", err)
+		return
+	}
+	b.log.Info("payment method saved for autopay", "user", o.VpnUserID)
 }

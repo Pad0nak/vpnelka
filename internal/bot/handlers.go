@@ -179,12 +179,42 @@ func (h *Handlers) sendMySubs(ctx context.Context, chatID, vpnUserID int64) {
 	kb := map[string]any{"inline_keyboard": [][]map[string]string{
 		{{"text": "Продлить", "callback_data": "renew"}},
 	}}
+	// статус автопродления показываем, только если есть чем платить
+	if vu, err := h.db.Users.Get(vpnUserID); err == nil && vu.PaymentMethodID != "" {
+		state := "выключено"
+		if vu.Autopay {
+			state = "включено ✅"
+		}
+		kb["inline_keyboard"] = append(kb["inline_keyboard"].([][]map[string]string),
+			[]map[string]string{{"text": "Автопродление: " + state, "callback_data": "autopay"}})
+	}
 	h.SendMessageE(ctx, chatID, strings.TrimRight(b.String(), "\n"), kb)
 }
 
 func (h *Handlers) handleCallback(ctx context.Context, u Update) {
 	cb := u.CallbackQuery
 	_ = h.bot.AnswerCallback(ctx, cb.ID, "")
+
+	// Переключатель автопродления.
+	if cb.Data == "autopay" {
+		vu, err := h.db.Users.GetByTelegramID(cb.From.ID)
+		if err != nil {
+			h.SendMessageE(ctx, chatOf(u), "Отправьте /start, чтобы выбрать тариф", nil)
+			return
+		}
+		newState := !vu.Autopay
+		if err := h.db.Users.SetAutopay(vu.ID, newState); err != nil {
+			h.SendMessageE(ctx, chatOf(u), "Не получилось, попробуйте позже", nil)
+			return
+		}
+		if newState {
+			h.SendMessageE(ctx, chatOf(u), "✅ Автопродление включено: спишем оплату за день до окончания подписки.", nil)
+		} else {
+			h.SendMessageE(ctx, chatOf(u), "Автопродление выключено. Продлевайте вручную через «Моя подписка».", nil)
+		}
+		h.sendMySubs(ctx, chatOf(u), vu.ID)
+		return
+	}
 
 	// «Продлить» из напоминания об окончании подписки.
 	if cb.Data == "renew" {
@@ -372,4 +402,20 @@ func (h *Handlers) RefillDue(ctx context.Context) (int, error) {
 		sent++
 	}
 	return sent, nil
+}
+
+// NotifyAutopayFailed — автосписание не прошло: юзеру и админу.
+func (h *Handlers) NotifyAutopayFailed(vpnUserID, subID int64, cause error) {
+	if vu, err := h.db.Users.Get(vpnUserID); err == nil && vu.TelegramID != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		msg := "⚠️ Не удалось автоматически продлить подписку: " + cause.Error() +
+			"\nПродлите вручную через «Моя подписка», иначе она скоро закончится."
+		h.SendMessageE(ctx, *vu.TelegramID, msg, nil)
+	}
+	if h.adminChat != 0 {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		h.SendMessageE(ctx, h.adminChat, fmt.Sprintf("⚠️ Автосписание не прошло: подписка #%d, юзер %d: %v", subID, vpnUserID, cause), nil)
+	}
 }
