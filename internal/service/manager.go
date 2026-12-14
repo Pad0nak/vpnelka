@@ -119,17 +119,25 @@ func (m *VpnManager) requireNodeHost(inb *store.Inbound) error {
 
 // ExtendOrCreate выдаёт тариф пользователю: продлевает существующую активную
 // подписку на инбаунде или создаёт новую (с раскаткой на ноду).
+// Повторная выдача переиспользует UUID прошлой подписки (даже остановленной),
+// чтобы у клиента не менялся конфиг.
 func (m *VpnManager) ExtendOrCreate(ctx context.Context, vpnUserID, inboundID int64, days int) error {
 	s, err := m.subs.GetActiveByUserInbound(vpnUserID, inboundID)
-	switch {
-	case err == nil:
-		return m.extendByID(ctx, s.ID, days)
-	case err == store.ErrNotFound:
-		_, err := m.Activate(ctx, vpnUserID, inboundID, days, nil)
-		return err
-	default:
+	if err != nil && err != store.ErrNotFound {
 		return err
 	}
+	if err == store.ErrNotFound {
+		// активной нет — берём последнюю (в т.ч. истёкшую/остановленную)
+		s, err = m.subs.GetLatestByUserInbound(vpnUserID, inboundID)
+		if err != nil && err != store.ErrNotFound {
+			return err
+		}
+	}
+	if s != nil {
+		return m.extendByID(ctx, s.ID, days) // Extend заодно реактивирует
+	}
+	_, err = m.Activate(ctx, vpnUserID, inboundID, days, nil)
+	return err
 }
 
 // extendByID — Extend + повторная раскатка при недоступности ноды не роняет операцию.

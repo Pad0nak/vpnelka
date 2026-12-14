@@ -37,13 +37,18 @@ func (r *SubscriptionRepo) Create(s *Subscription) (int64, error) {
 }
 
 func (r *SubscriptionRepo) Get(id int64) (*Subscription, error) {
+	return scanSub(r.db.QueryRow(`SELECT `+subCols+` FROM subscriptions WHERE id=?`, id).Scan)
+}
+
+const subCols = `id, vpn_user_id, inbound_id, uuid, active, expires_at, traffic_limit_bytes, traffic_used_bytes`
+
+// scanSub читает одну подписку из строки.
+func scanSub(scan func(dest ...any) error) (*Subscription, error) {
 	var s Subscription
 	var active int
 	var expires string
 	var limit sql.NullInt64
-	err := r.db.QueryRow(`SELECT id, vpn_user_id, inbound_id, uuid, active, expires_at, traffic_limit_bytes, traffic_used_bytes
-		FROM subscriptions WHERE id=?`, id).
-		Scan(&s.ID, &s.VpnUserID, &s.InboundID, &s.UUID, &active, &expires, &limit, &s.TrafficUsed)
+	err := scan(&s.ID, &s.VpnUserID, &s.InboundID, &s.UUID, &active, &expires, &limit, &s.TrafficUsed)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrNotFound
 	}
@@ -174,6 +179,13 @@ func b2i(b bool) int {
 		return 1
 	}
 	return 0
+}
+
+// GetLatestByUserInbound — последняя подписка юзера на инбаунде (в т.ч. неактивная).
+// Нужна для повторной выдачи: переиспользуем UUID, чтобы у клиента не менялся конфиг.
+func (r *SubscriptionRepo) GetLatestByUserInbound(vpnUserID, inboundID int64) (*Subscription, error) {
+	return scanSub(r.db.QueryRow(`SELECT `+subCols+` FROM subscriptions
+		WHERE vpn_user_id=? AND inbound_id=? ORDER BY id DESC LIMIT 1`, vpnUserID, inboundID).Scan)
 }
 
 // SetInbound меняет инбаунд подписки.

@@ -310,3 +310,28 @@ func (f *flowNode) AddVLESSUser(_ context.Context, _, _, _, flow string) error {
 func (f *flowNode) RemoveVLESSUser(context.Context, string, string) error { return nil }
 func (f *flowNode) UserTraffic(context.Context, string) (int64, error)    { return 0, nil }
 func (f *flowNode) Close() error                                          { return nil }
+
+func TestExtendOrCreateReusesStoppedSubUUID(t *testing.T) {
+	m, fn := setupManager(t)
+	ctx := context.Background()
+	subID, err := m.Activate(ctx, 1, 1, 30, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Stop(ctx, subID); err != nil {
+		t.Fatal(err)
+	}
+	old, _ := m.subs.Get(subID)
+
+	// повторная выдача: та же подписка (тот же uuid), снова активна
+	if err := m.ExtendOrCreate(ctx, 1, 1, 30); err != nil {
+		t.Fatal(err)
+	}
+	s, _ := m.subs.Get(subID)
+	if !s.Active || s.UUID != old.UUID {
+		t.Fatalf("must reactivate same sub: active=%v uuid=%s", s.Active, s.UUID)
+	}
+	if len(fn.users) != 1 {
+		t.Fatalf("user must be pushed back: %v", fn.users)
+	}
+}
