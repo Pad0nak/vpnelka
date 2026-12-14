@@ -69,13 +69,12 @@ func (sp *SubPage) serve(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	v := links.VLESS{
-		UUID: uuid,
-		Host: node.Host,
-		Port: inb.Port,
-		Name: node.Name + " — VPNelka",
+	if inb.Security == store.SecReality && !links.RealityLinkOK(inb) {
+		writeMsgPage(w, http.StatusServiceUnavailable, "Сервер настраивается",
+			"Подписка активна, но сервер ещё доготавливается. Загляните через несколько минут.")
+		return
 	}
-	url := v.URL()
+	url := links.FromInbound(uuid, node.Host, node.Name+" — VPNelka", inb).URL()
 
 	// Браузер → HTML, клиент → base64-подписка.
 	accept := r.Header.Get("Accept")

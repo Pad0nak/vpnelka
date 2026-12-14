@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/pad0nak/vpnelka/internal/links"
 	"github.com/pad0nak/vpnelka/internal/store"
 )
 
@@ -110,6 +111,9 @@ func (m *VpnManager) requireNodeHost(inb *store.Inbound) error {
 	if strings.TrimSpace(node.Host) == "" {
 		return fmt.Errorf("у ноды %q не заполнен публичный адрес (host) — юзер получил бы нерабочую ссылку", node.Name)
 	}
+	if inb.Security == store.SecReality && !links.RealityLinkOK(inb) {
+		return fmt.Errorf("у инбаунда %q не заданы public_key/sni для reality — клиент не подключится", inb.Tag)
+	}
 	return nil
 }
 
@@ -184,6 +188,35 @@ func (m *VpnManager) ExpiredStop(ctx context.Context) (int, error) {
 		stopped++
 	}
 	return stopped, nil
+}
+
+// MoveToInbound переносит подписку на другой инбаунд: снимает юзера со старой
+// ноды и раскатывает на новой. UUID сохраняется (ссылка не меняется по uuid,
+// но меняются host/порт/транспорт — клиенту нужен свежий конфиг).
+func (m *VpnManager) MoveToInbound(ctx context.Context, subID, inboundID int64) error {
+	s, err := m.subs.Get(subID)
+	if err != nil {
+		return err
+	}
+	if s.InboundID == inboundID {
+		return nil
+	}
+	newInb, err := m.inb.Get(inboundID)
+	if err != nil {
+		return fmt.Errorf("inbound %d: %w", inboundID, err)
+	}
+	if err := m.requireNodeHost(newInb); err != nil {
+		return err
+	}
+	if oldInb, err := m.inb.Get(s.InboundID); err == nil {
+		if err := m.dropUser(ctx, oldInb, subID); err != nil {
+			m.log.Warn("move: drop from old inbound", "sub", subID, "err", err)
+		}
+	}
+	if err := m.subs.SetInbound(subID, inboundID); err != nil {
+		return err
+	}
+	return m.pushUser(ctx, newInb, subID, s.UUID)
 }
 
 // Stop деактивирует подписку и снимает юзера с ноды (лимит трафика, админ и т.п.).

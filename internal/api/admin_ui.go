@@ -34,7 +34,7 @@ nav a{margin-right:1rem}
 <p>{{if .Token}}<span class="ok">Авторизован</span> · <form class="inline" method="post" action="/admin/logout"><button>Выйти</button></form>{{else}}<span class="bad">Не авторизован</span>{{end}}</p>
 {{range .Flash}}<p class="ok">{{.}}</p>{{end}}{{range .Errs}}<p class="bad">{{.}}</p>{{end}}
 {{if .Token}}
-<nav><a href="/admin">Тарифы</a><a href="/admin?tab=orders">Заказы</a><a href="/admin?tab=subs">Подписки</a><a href="/admin?tab=nodes">Ноды</a></nav>
+<nav><a href="/admin">Тарифы</a><a href="/admin?tab=orders">Заказы</a><a href="/admin?tab=subs">Подписки</a><a href="/admin?tab=nodes">Ноды</a><a href="/admin?tab=inbounds">Инбаунды</a></nav>
 {{if eq .Tab "orders"}}<h2>Заказы</h2>
 <table><tr><th>ID</th><th>Юзер</th><th>Тариф</th><th>Сумма</th><th>Статус</th><th>Создан</th><th></th></tr>
 {{range .Orders}}<tr><td>{{.ID}}</td><td>{{.VpnUserID}}</td><td>{{.TariffID}}</td><td>{{printf "%.2f" (divf .AmountKop 100)}} ₽</td>
@@ -42,11 +42,30 @@ nav a{margin-right:1rem}
 <td>{{if eq .Status "pending"}}<form class="inline" method="post" action="/admin/orders/{{.ID}}/confirm"><button>Подтвердить оплату</button></form>{{end}}</td></tr>{{end}}</table>{{end}}
 {{if eq .Tab "subs"}}<h2>Подписки</h2>
 <table><tr><th>ID</th><th>Юзер</th><th>Инбаунд</th><th>UUID</th><th>Активна</th><th>До</th><th>Трафик</th></tr>
-{{range .Subs}}<tr><td>{{.ID}}</td><td>{{.VpnUserID}}</td><td>{{.InboundID}}</td><td style="font-size:.75rem">{{.UUID}}</td>
+{{range .Subs}}<tr><td>{{.ID}}</td><td>{{.VpnUserID}}</td><td>{{.InboundID}}</td><td style="font-size:.75rem">{{.UUID}}</td><td><a href="/s/{{.UUID}}" target="_blank">ссылка</a></td>
 <td>{{if .Active}}✅{{else}}❌{{end}}</td><td>{{.ExpiresAt.Format "02.01.2006"}}</td><td>{{traffic .TrafficUsed}}</td></tr>{{end}}</table>{{end}}
 {{if eq .Tab "nodes"}}<h2>Ноды</h2>
 <table><tr><th>ID</th><th>Имя</th><th>API</th><th>Хост</th><th>Заметка</th></tr>
 {{range .Nodes}}<tr><td>{{.ID}}</td><td>{{.Name}}</td><td>{{.APIAddr}}</td><td>{{.Host}}</td><td>{{.Remark}}</td></tr>{{end}}</table>
+{{end}}
+{{if eq .Tab "inbounds"}}<h2>Инбаунды</h2>
+<table><tr><th>ID</th><th>Нода</th><th>Тег</th><th>Порт</th><th>Транспорт</th><th>Транспортные параметры</th></tr>
+{{range .Inbounds}}<tr><td>{{.ID}}</td><td>{{.NodeID}}</td><td>{{.Tag}}</td><td>{{.Port}}</td>
+<td>{{.Network}} / {{.Security}}</td>
+<td style="font-size:.75rem">sni={{.SNI}} fp={{.Fingerprint}} pbk={{.PublicKey}} sid={{.ShortID}} flow={{.Flow}}</td></tr>{{end}}</table>
+<h3>Новый инбаунд</h3>
+<form method="post" action="/admin/inbounds">
+<input name="node_id" type="number" placeholder="ID ноды" required size="6">
+<input name="tag" placeholder="Тег в Xray (vless-in)" required>
+<input name="port" type="number" placeholder="Порт" required size="6">
+<select name="security"><option value="none">none</option><option value="tls">tls</option><option value="reality" selected>reality</option></select>
+<input name="sni" placeholder="SNI (маскировка)">
+<input name="fingerprint" placeholder="fp (chrome)" value="chrome" size="8">
+<input name="public_key" placeholder="pbk (публичный ключ)" size="20">
+<input name="short_id" placeholder="sid (hex)" size="6">
+<input name="flow" placeholder="flow (xtls-rprx-vision)" value="xtls-rprx-vision" size="14">
+<button>Создать</button></form>
+<p style="font-size:.85rem">Приватный ключ reality генерируется так: <code>vpnelka -reality-gen</code> — первую строку в конфиг Xray, вторую (публичную) в поле pbk.</p>
 <h2>Тарифы</h2>
 <table><tr><th>ID</th><th>Название</th><th>Дней</th><th>Цена</th><th>Активен</th></tr>
 {{range .Tariffs}}<tr><td>{{.ID}}</td><td>{{.Name}}</td><td>{{.Days}}</td><td>{{printf "%.2f" (divf .PriceKop 100)}} ₽</td><td>{{if .Active}}✅{{else}}❌{{end}}</td></tr>{{end}}</table>
@@ -84,6 +103,7 @@ type adminData struct {
 	Orders   []store.Order
 	Subs     []store.Subscription
 	Nodes    []store.Node
+	Inbounds []store.Inbound
 	Tariffs  []store.Tariff
 }
 
@@ -93,6 +113,7 @@ func (a *API) RegisterAdmin(mux *http.ServeMux) {
 	mux.HandleFunc("POST /admin/logout", a.adminLogout)
 	mux.HandleFunc("POST /admin/orders/{id}/confirm", a.adminConfirm)
 	mux.HandleFunc("POST /admin/tariffs", a.adminCreateTariff)
+	mux.HandleFunc("POST /admin/inbounds", a.adminCreateInbound)
 }
 
 func (a *API) adminToken(r *http.Request) string {
@@ -130,7 +151,7 @@ func (a *API) adminPage(w http.ResponseWriter, r *http.Request) {
 	}
 	tab := r.URL.Query().Get("tab")
 	switch tab {
-	case "", "orders", "subs", "nodes":
+	case "", "orders", "subs", "nodes", "inbounds":
 	default:
 		tab = ""
 	}
@@ -147,6 +168,9 @@ func (a *API) renderAdmin(w http.ResponseWriter, tok, tab string, flash, errs []
 	}
 	if nodes, err := a.db.Nodes.List(); err == nil {
 		d.Nodes = nodes
+	}
+	if inbs, err := a.db.Inbounds.ListAll(); err == nil {
+		d.Inbounds = inbs
 	}
 	if tariffs, err := a.db.Tariffs.List(false); err == nil {
 		d.Tariffs = tariffs
@@ -203,6 +227,39 @@ func (a *API) adminCreateTariff(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	http.Redirect(w, r, "/admin?tab=nodes", http.StatusSeeOther)
+}
+
+// adminCreateInbound — создание инбаунда с параметрами транспорта.
+func (a *API) adminCreateInbound(w http.ResponseWriter, r *http.Request) {
+	if !a.adminSession(r, w) {
+		return
+	}
+	nodeID, err1 := strconv.ParseInt(r.FormValue("node_id"), 10, 64)
+	port, err2 := strconv.Atoi(r.FormValue("port"))
+	tag := r.FormValue("tag")
+	if tag == "" || err1 != nil || err2 != nil || port <= 0 {
+		http.Error(w, "bad form values", http.StatusBadRequest)
+		return
+	}
+	in := &store.Inbound{
+		NodeID: nodeID, Tag: tag, Port: port, Protocol: "vless",
+		Network:     "tcp",
+		Security:    r.FormValue("security"),
+		SNI:         r.FormValue("sni"),
+		Fingerprint: r.FormValue("fingerprint"),
+		PublicKey:   r.FormValue("public_key"),
+		ShortID:     r.FormValue("short_id"),
+		Flow:        r.FormValue("flow"),
+	}
+	if in.Security == store.SecReality && (in.PublicKey == "" || in.SNI == "") {
+		http.Error(w, "для reality нужны pbk и sni", http.StatusBadRequest)
+		return
+	}
+	if _, err := a.db.Inbounds.Create(in); err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	http.Redirect(w, r, "/admin?tab=inbounds", http.StatusSeeOther)
 }
 
 // adminSession — проверка cookie-токена для POST-форм админки.

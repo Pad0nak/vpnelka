@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/pad0nak/vpnelka/internal/links"
 	"github.com/pad0nak/vpnelka/internal/service"
 	"github.com/pad0nak/vpnelka/internal/store"
 	"github.com/pad0nak/vpnelka/internal/yookassa"
@@ -328,8 +329,7 @@ func (h *Handlers) subMessage(subID int64, renewed bool) string {
 		fmt.Fprintf(&b, "✅ VPN активен до %s!\n\n", s.ExpiresAt.Format("02.01.2006"))
 		b.WriteString("Импортируйте в приложение (Happ, v2rayNG):\n\n")
 	}
-	fmt.Fprintf(&b, "vless://%s@%s:%d?security=none&encryption=none#%s\n\n",
-		s.UUID, node.Host, inb.Port, node.Name)
+	b.WriteString(links.FromInbound(s.UUID, node.Host, node.Name, inb).URL() + "\n\n")
 	fmt.Fprintf(&b, "Или URL подписки: %s/s/%s", h.publicURL, s.UUID)
 	return b.String()
 }

@@ -246,3 +246,39 @@ func TestActivateRefusesNodeWithoutHost(t *testing.T) {
 		t.Fatal("nothing should be pushed")
 	}
 }
+
+func TestMoveToInbound(t *testing.T) {
+	m, fn := setupManager(t)
+	ctx := context.Background()
+	// инбаунд 2 без host должно отклонить
+	if _, err := m.Activate(ctx, 1, 1, 30, nil); err != nil {
+		t.Fatal(err)
+	}
+	subID := int64(1)
+	if err := m.MoveToInbound(ctx, subID, 2); err == nil {
+		t.Fatal("move to hostless node must fail")
+	}
+	fn.users = map[string]string{}
+	if err := m.MoveToInbound(ctx, subID, 1); err != nil {
+		t.Fatal(err)
+	}
+	// тот же инбаунд — no-op
+	if n := len(fn.users); n != 0 {
+		t.Fatalf("same inbound must be no-op, pushes=%d", n)
+	}
+}
+
+func TestMoveToInboundSameIsNoop(t *testing.T) {
+	m, fn := setupManager(t)
+	ctx := context.Background()
+	if _, err := m.Activate(ctx, 1, 1, 30, nil); err != nil {
+		t.Fatal(err)
+	}
+	fn.users = map[string]string{}
+	if err := m.MoveToInbound(ctx, 1, 1); err != nil {
+		t.Fatal(err)
+	}
+	if len(fn.users) != 0 {
+		t.Fatal("no-op move must not push")
+	}
+}

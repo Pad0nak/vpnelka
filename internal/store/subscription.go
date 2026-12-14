@@ -176,6 +176,18 @@ func b2i(b bool) int {
 	return 0
 }
 
+// SetInbound меняет инбаунд подписки.
+func (r *SubscriptionRepo) SetInbound(id, inboundID int64) error {
+	res, err := r.db.Exec(`UPDATE subscriptions SET inbound_id=? WHERE id=?`, inboundID, id)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
 // AddTraffic прибавляет дельту к счётчику израсходованного трафика подписки.
 func (r *SubscriptionRepo) AddTraffic(id, deltaBytes int64) error {
 	_, err := r.db.Exec(`UPDATE subscriptions SET traffic_used_bytes = traffic_used_bytes + ? WHERE id=?`, deltaBytes, id)

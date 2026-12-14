@@ -35,6 +35,7 @@ func (a *API) Register(mux *http.ServeMux) {
 	mux.Handle("POST /api/nodes", a.auth(a.createNode))
 	mux.Handle("POST /api/inbounds", a.auth(a.createInbound))
 	mux.Handle("GET /api/subscriptions", a.auth(a.listSubs))
+	mux.Handle("PATCH /api/subscriptions/{id}/inbound", a.auth(a.moveSub))
 	mux.Handle("POST /api/traffic/collect", a.auth(a.collectTraffic))
 	mux.Handle("POST /api/orders", a.auth(a.createOrder))
 	mux.Handle("POST /api/orders/{id}/confirm", a.auth(a.confirmOrder))
@@ -157,6 +158,30 @@ func (a *API) listSubs(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, list)
+}
+
+// moveSub: {"inbound_id":2} → переносит подписку на другой инбаунд
+// (снять юзера со старого, раскатать на новый).
+func (a *API) moveSub(w http.ResponseWriter, r *http.Request) {
+	id, err := pathID(r)
+	if err != nil {
+		http.Error(w, "bad id", http.StatusBadRequest)
+		return
+	}
+	var body struct {
+		InboundID int64 `json:"inbound_id"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil || body.InboundID == 0 {
+		http.Error(w, "bad body", http.StatusBadRequest)
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
+	defer cancel()
+	if err := a.vpn.MoveToInbound(ctx, id, body.InboundID); err != nil {
+		writeErr(w, err)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
 }
 
 // createOrder: {"vpn_user_id":1,"tariff_id":1} → создаёт заказ.

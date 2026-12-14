@@ -51,7 +51,7 @@ func TestSubPage(t *testing.T) {
 	if got := rec.Header().Get("Content-Type"); got != "text/plain; charset=utf-8" {
 		t.Fatalf("ct: %s", got)
 	}
-	if want := "vless://aaaa-bbbb@vpn1.example.ru:443?security=none&encryption=none#msk-1%20%E2%80%94%20VPNelka"; !containsDecoded(body, want) {
+	if want := "vless://aaaa-bbbb@vpn1.example.ru:443?encryption=none&type=tcp&security=none#msk-1%20%E2%80%94%20VPNelka"; !containsDecoded(body, want) {
 		t.Fatalf("body: %q", body)
 	}
 
