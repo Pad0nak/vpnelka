@@ -49,7 +49,8 @@ nav a{margin-right:1rem}
 <td>{{if .Active}}<form class="inline" method="post" action="/admin/subscriptions/{{.ID}}/stop"><button>Стоп</button></form>{{end}}</td></tr>{{end}}</table>
 <h3>Выдать подписку вручную</h3>
 <form method="post" action="/admin/grant">
-<input name="note" placeholder="Имя/заметка юзера" required>
+<input name="user_id" type="number" placeholder="ID юзера (пусто=новый)" size="10">
+<input name="note" placeholder="Имя/заметка (для нового юзера)">
 <select name="inbound_id">{{range .Inbounds}}<option value="{{.ID}}">инбаунд {{.ID}} — {{.Tag}} ({{.Security}})</option>{{end}}</select>
 <input name="days" type="number" placeholder="Дней" required size="6">
 <input name="limit_gb" type="number" step="0.1" placeholder="Лимит ГБ (пусто=∞)" size="12">
@@ -316,8 +317,22 @@ func (a *API) adminGrant(w http.ResponseWriter, r *http.Request) {
 	note := strings.TrimSpace(r.FormValue("note"))
 	inboundID, err1 := strconv.ParseInt(r.FormValue("inbound_id"), 10, 64)
 	days, err2 := strconv.Atoi(r.FormValue("days"))
-	if note == "" || err1 != nil || err2 != nil || days <= 0 {
+	if err1 != nil || err2 != nil || days <= 0 {
 		http.Error(w, "bad form values", http.StatusBadRequest)
+		return
+	}
+	// указан юзер → продлеваем ему; иначе создаём нового по заметке
+	var existingID int64
+	if v := r.FormValue("user_id"); v != "" {
+		id, err := strconv.ParseInt(v, 10, 64)
+		if err != nil || id <= 0 {
+			http.Error(w, "bad user_id", http.StatusBadRequest)
+			return
+		}
+		existingID = id
+	}
+	if existingID == 0 && note == "" {
+		http.Error(w, "нужна заметка или ID существующего юзера", http.StatusBadRequest)
 		return
 	}
 	var limit *int64
@@ -332,6 +347,14 @@ func (a *API) adminGrant(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
 	defer cancel()
+	if existingID != 0 {
+		if err := a.vpn.ExtendOrCreate(ctx, existingID, inboundID, days); err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		http.Redirect(w, r, "/admin?tab=subs", http.StatusSeeOther)
+		return
+	}
 	vuID, err := a.db.Users.Create(&store.VpnUser{Note: note})
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)

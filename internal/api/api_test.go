@@ -11,6 +11,7 @@ import (
 	"net/url"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/pad0nak/vpnelka/internal/service"
 	"github.com/pad0nak/vpnelka/internal/store"
@@ -243,6 +244,29 @@ func TestAdminGrantAndStopAndRevenue(t *testing.T) {
 	code, body := req(t, c, http.MethodGet, srv.URL+"/api/subscriptions", tok, nil)
 	if code != 200 || !strings.Contains(string(body), `"traffic_limit_bytes":10737418240`) {
 		t.Fatalf("sub with 10GB limit expected, got %d %s", code, body)
+	}
+
+	// продление существующего юзера той же формой: срок вырастает, новых юзеров нет
+	code, before := req(t, c, http.MethodGet, srv.URL+"/api/subscriptions", tok, nil)
+	if code != 200 {
+		t.Fatal("list")
+	}
+	var subsBefore []store.Subscription
+	_ = json.Unmarshal(before, &subsBefore)
+	resp, err = c2.PostForm(srv.URL+"/admin/grant",
+		url.Values{"user_id": {"1"}, "inbound_id": {"1"}, "days": {"30"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	code, after := req(t, c, http.MethodGet, srv.URL+"/api/subscriptions", tok, nil)
+	var subsAfter []store.Subscription
+	_ = json.Unmarshal(after, &subsAfter)
+	if code != 200 || len(subsAfter) != len(subsBefore) {
+		t.Fatalf("extension must not create subs: %d", len(subsAfter))
+	}
+	if !subsAfter[0].ExpiresAt.After(subsBefore[0].ExpiresAt.Add(20 * 24 * time.Hour)) {
+		t.Fatalf("expiry must grow: %v -> %v", subsBefore[0].ExpiresAt, subsAfter[0].ExpiresAt)
 	}
 
 	// стоп подписки
