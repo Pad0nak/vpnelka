@@ -44,7 +44,8 @@ curl http://127.0.0.1:8080/healthz   # {"status":"ok",...}
 | `VPNELKA_DB_PATH` | путь к SQLite-базе |
 | `VPNELKA_ADMIN_TOKEN` | bearer-токен админ-API (`/api/...`) |
 | `VPNELKA_TG_TOKEN` | токен Telegram-бота (@BotFather) |
-| `VPNELKA_PUBLIC_URL` | публичный URL панели (для ссылок в боте) |
+| `VPNELKA_PUBLIC_URL` | публичный URL панели — **обязателен для прода**: попадает в ссылки подписки |
+| `VPNELKA_ADMIN_TG` | (опц.) ваш Telegram-id: служебные алерты (оплаченный заказ без выдачи) |
 | `VPNELKA_YK_SHOP_ID` / `VPNELKA_YK_SECRET` | ЮKassa магазин |
 | `VPNELKA_LICENSE` / `VPNELKA_LICENSE_SECRET` | лицензионный ключ и секрет |
 

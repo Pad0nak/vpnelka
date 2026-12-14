@@ -48,10 +48,15 @@ func userEmail(subID int64) string {
 // Activate создаёт подписку в БД и раскатывает пользователя на ноду.
 // Если нода недоступна — подписка создаётся в статусе active, а раскатка
 // будет повторена фоновым воркером (reconcile).
+// Несконфигурированная нода (пустой host) — ошибка до создания подписки:
+// иначе юзер заплатит и получит нерабочую ссылку.
 func (m *VpnManager) Activate(ctx context.Context, vpnUserID, inboundID int64, days int, trafficLimit *int64) (int64, error) {
 	inb, err := m.inb.Get(inboundID)
 	if err != nil {
 		return 0, fmt.Errorf("inbound %d: %w", inboundID, err)
+	}
+	if err := m.requireNodeHost(inb); err != nil {
+		return 0, err
 	}
 	uuid, err := store.NewUUID()
 	if err != nil {
@@ -77,9 +82,6 @@ func (m *VpnManager) Activate(ctx context.Context, vpnUserID, inboundID int64, d
 
 // Extend продлевает подписку; если подписка была деактивирована — заново раскатывает юзера.
 func (m *VpnManager) Extend(ctx context.Context, subID int64, days int) error {
-	if err := m.subs.Extend(subID, days, time.Now()); err != nil {
-		return err
-	}
 	s, err := m.subs.Get(subID)
 	if err != nil {
 		return err
@@ -88,8 +90,27 @@ func (m *VpnManager) Extend(ctx context.Context, subID int64, days int) error {
 	if err != nil {
 		return err
 	}
+	if err := m.requireNodeHost(inb); err != nil {
+		return err
+	}
+	if err := m.subs.Extend(subID, days, time.Now()); err != nil {
+		return err
+	}
 	// после продления подписка снова активна — гарантируем наличие юзера на ноде
 	return m.pushUser(ctx, inb, s.ID, s.UUID)
+}
+
+// requireNodeHost — у ноды инбаунда должен быть публичный host,
+// иначе юзер получит ссылку на localhost.
+func (m *VpnManager) requireNodeHost(inb *store.Inbound) error {
+	node, err := m.nodes.Get(inb.NodeID)
+	if err != nil {
+		return fmt.Errorf("node %d: %w", inb.NodeID, err)
+	}
+	if strings.TrimSpace(node.Host) == "" {
+		return fmt.Errorf("у ноды %q не заполнен публичный адрес (host) — юзер получил бы нерабочую ссылку", node.Name)
+	}
+	return nil
 }
 
 // ExtendOrCreate выдаёт тариф пользователю: продлевает существующую активную

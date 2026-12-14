@@ -17,7 +17,7 @@ func setupBilling(t *testing.T) (*Billing, *VpnManager, *fakeNode) {
 	}
 	t.Cleanup(func() { db.Close() })
 
-	if _, err := db.Nodes.Create(&store.Node{Name: "n1", APIAddr: "fake:1"}); err != nil {
+	if _, err := db.Nodes.Create(&store.Node{Name: "n1", APIAddr: "fake:1", Host: "vpn.example.ru"}); err != nil {
 		t.Fatalf("node: %v", err)
 	}
 	if _, err := db.Inbounds.Create(&store.Inbound{NodeID: 1, Tag: "vless-in", Port: 443, Protocol: "vless"}); err != nil {

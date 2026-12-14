@@ -216,3 +216,40 @@ func (r *SubscriptionRepo) List() ([]Subscription, error) {
 	}
 	return out, rows.Err()
 }
+
+// ListExpiringSoon — активные подписки, истекающие в пределах within и без
+// отправленного напоминания. Для рассылки «продлите заранее».
+func (r *SubscriptionRepo) ListExpiringSoon(now time.Time, within time.Duration) ([]Subscription, error) {
+	limit := now.Add(within).UTC().Format(time.RFC3339)
+	rows, err := r.db.Query(`SELECT id, vpn_user_id, inbound_id, uuid, active, expires_at, traffic_limit_bytes, traffic_used_bytes
+		FROM subscriptions
+		WHERE active=1 AND expiry_notified_at IS NULL AND expires_at > ? AND expires_at <= ?
+		ORDER BY expires_at`, now.UTC().Format(time.RFC3339), limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []Subscription
+	for rows.Next() {
+		var s Subscription
+		var active int
+		var expires string
+		var lim sql.NullInt64
+		if err := rows.Scan(&s.ID, &s.VpnUserID, &s.InboundID, &s.UUID, &active, &expires, &lim, &s.TrafficUsed); err != nil {
+			return nil, err
+		}
+		s.Active = active != 0
+		s.TrafficLimit = nullableInt(lim)
+		if s.ExpiresAt, err = time.Parse(time.RFC3339, expires); err != nil {
+			return nil, err
+		}
+		out = append(out, s)
+	}
+	return out, rows.Err()
+}
+
+// MarkExpiryNotified помечает подписку как «напоминание отправлено».
+func (r *SubscriptionRepo) MarkExpiryNotified(id int64, at time.Time) error {
+	_, err := r.db.Exec(`UPDATE subscriptions SET expiry_notified_at=? WHERE id=?`, at.UTC().Format(time.RFC3339), id)
+	return err
+}

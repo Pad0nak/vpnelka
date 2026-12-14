@@ -94,7 +94,7 @@ func setupBotWorld(t *testing.T) (*fakeTG, *Handlers) {
 		t.Fatalf("db: %v", err)
 	}
 	t.Cleanup(func() { db.Close() })
-	if _, err := db.Nodes.Create(&store.Node{Name: "n1", APIAddr: "fake:1"}); err != nil {
+	if _, err := db.Nodes.Create(&store.Node{Name: "n1", APIAddr: "fake:1", Host: "vpn.example.ru"}); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := db.Inbounds.Create(&store.Inbound{NodeID: 1, Tag: "vless-in", Port: 443, Protocol: "vless"}); err != nil {
@@ -162,8 +162,15 @@ func TestBotFlow(t *testing.T) {
 	ft.mu.Lock()
 	text1, _ := ft.sent[0]["text"].(string)
 	ft.mu.Unlock()
-	if !strings.Contains(text1, "Выберите тариф") {
-		t.Fatalf("first message: %q", text1)
+	if !strings.Contains(text1, "Привет") {
+		t.Fatalf("first message must greet: %q", text1)
+	}
+	// второе сообщение — меню тарифов
+	ft.mu.Lock()
+	text2, _ := ft.sent[1]["text"].(string)
+	ft.mu.Unlock()
+	if !strings.Contains(text2, "Выберите тариф") {
+		t.Fatalf("second message must be tariff menu: %q", text2)
 	}
 
 	// пользователь нажал тариф (callback buy:1:1)
@@ -182,13 +189,13 @@ func TestBotFlow(t *testing.T) {
 	waitFor(t, time.Second, func() bool {
 		ft.mu.Lock()
 		defer ft.mu.Unlock()
-		return len(ft.sent) > 1
+		return len(ft.sent) > 2
 	})
 	ft.mu.Lock()
-	text2, _ := ft.sent[1]["text"].(string)
+	payText, _ := ft.sent[2]["text"].(string)
 	ft.mu.Unlock()
-	if !strings.Contains(text2, "https://yoo/pay/1") {
-		t.Fatalf("payment link: %q", text2)
+	if !strings.Contains(payText, "https://yoo/pay/1") {
+		t.Fatalf("payment link: %q", payText)
 	}
 	cancel()
 }
@@ -207,3 +214,61 @@ func waitFor(t *testing.T, d time.Duration, f func() bool) {
 
 var _ = fmt.Sprintf
 var _ = os.Getenv
+
+func TestExpiryReminderAndRenewButton(t *testing.T) {
+	ft, h := setupBotWorld(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	// юзер + подписка, истекающая через 2 дня
+	vuID, err := h.db.Users.Create(&store.VpnUser{TelegramID: ptrInt64(555), Note: "@user1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	subID, err := h.db.Subs.Create(&store.Subscription{
+		VpnUserID: vuID, InboundID: 1, UUID: "u-1", Active: true,
+		ExpiresAt: time.Now().Add(48 * time.Hour),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	n, err := h.RefillDue(ctx)
+	if err != nil || n != 1 {
+		t.Fatalf("refill due: n=%d err=%v", n, err)
+	}
+	ft.mu.Lock()
+	if len(ft.sent) != 1 {
+		ft.mu.Unlock()
+		t.Fatalf("want 1 reminder, got %d", len(ft.sent))
+	}
+	text, _ := ft.sent[0]["text"].(string)
+	ft.mu.Unlock()
+	if !strings.Contains(text, "истекает") {
+		t.Fatalf("reminder text: %q", text)
+	}
+
+	// повторный проход — без дублей
+	if n, _ := h.RefillDue(ctx); n != 0 {
+		t.Fatalf("second pass must not repeat: %d", n)
+	}
+	s, _ := h.db.Subs.Get(subID)
+	if s == nil {
+		t.Fatal("sub must exist")
+	}
+
+	// кнопка «Продлить» (callback renew) → меню тарифов
+	var cu Update
+	if err := json.Unmarshal([]byte(`{"update_id":2,"callback_query":{"id":"cb1","from":{"id":555},"data":"renew"}}`), &cu); err != nil {
+		t.Fatal(err)
+	}
+	h.HandleUpdateForTest(ctx, cu)
+	ft.mu.Lock()
+	defer ft.mu.Unlock()
+	last := ft.sent[len(ft.sent)-1]
+	if txt, _ := last["text"].(string); !strings.Contains(txt, "Выберите тариф") {
+		t.Fatalf("renew must open tariff menu, got %q", txt)
+	}
+}
+
+func ptrInt64(v int64) *int64 { return &v }

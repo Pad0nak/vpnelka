@@ -21,7 +21,7 @@ func TestWebhookFullFlow(t *testing.T) {
 	}
 	t.Cleanup(func() { db.Close() })
 
-	_, _ = db.Nodes.Create(&store.Node{Name: "n1", APIAddr: "fake:1"})
+	_, _ = db.Nodes.Create(&store.Node{Name: "n1", APIAddr: "fake:1", Host: "vpn.example.ru"})
 	if _, err := db.Inbounds.Create(&store.Inbound{NodeID: 1, Tag: "vless-in", Port: 443, Protocol: "vless"}); err != nil {
 		t.Fatalf("inbound: %v", err)
 	}

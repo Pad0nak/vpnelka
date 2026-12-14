@@ -45,6 +45,8 @@ VPNELKA_ADMIN_TOKEN=
 # Telegram-бот (@BotFather)
 VPNELKA_TG_TOKEN=
 VPNELKA_PUBLIC_URL=
+# Ваш Telegram-id для алертов (опционально)
+VPNELKA_ADMIN_TG=
 
 # ЮKassa (магазин)
 VPNELKA_YK_SHOP_ID=

@@ -18,6 +18,9 @@ type Billing struct {
 	// OnFulfilled вызывается после успешной выдачи подписки
 	// (для уведомления пользователя, напр. из бота). nil — без уведомления.
 	OnFulfilled func(vpnUserID, subID int64, grantedDays int)
+	// OnGrantFailed вызывается, если заказ оплачен, но подписка не выдана
+	// (застрявший платёж). nil — только лог.
+	OnGrantFailed func(orderID, vpnUserID int64, cause error)
 }
 
 func NewBilling(db *store.DB, vpn *VpnManager, log *slog.Logger) *Billing {
@@ -80,6 +83,9 @@ func (b *Billing) ConfirmPayment(ctx context.Context, paymentID int64, at time.T
 	if err := b.grantTariff(ctx, o.VpnUserID, o.TariffID); err != nil {
 		// Заказ оплачен, но подписка не выдана — чинится ручным reconcile.
 		b.log.Error("order paid but grant failed", "order", o.ID, "err", err)
+		if b.OnGrantFailed != nil {
+			go b.OnGrantFailed(o.ID, o.VpnUserID, err)
+		}
 		return err
 	}
 	b.log.Info("order fulfilled", "order", o.ID, "user", o.VpnUserID, "tariff", o.TariffID)

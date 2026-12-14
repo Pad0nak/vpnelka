@@ -15,10 +15,13 @@ import (
 // Клиенты (Happ/v2rayNG) получают base64-список vless-ссылок,
 // браузеры — человекочитаемую страницу со ссылкой.
 type SubPage struct {
-	db *store.DB
+	db        *store.DB
+	publicURL string // базовый публичный адрес панели (без / в конце)
 }
 
-func NewSubPage(db *store.DB) *SubPage { return &SubPage{db: db} }
+func NewSubPage(db *store.DB, publicURL string) *SubPage {
+	return &SubPage{db: db, publicURL: strings.TrimRight(publicURL, "/")}
+}
 
 func (sp *SubPage) Register(mux *http.ServeMux) {
 	mux.Handle("GET /s/{uuid}", http.HandlerFunc(sp.serve))
@@ -47,7 +50,8 @@ func (sp *SubPage) serve(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if active == 0 || expires.Before(time.Now()) {
-		http.Error(w, "subscription expired", http.StatusGone)
+		writeMsgPage(w, http.StatusGone, "Подписка неактивна",
+			"Срок подписки закончился. Продлите её в Telegram-боте: отправьте /start и выберите тариф — доступ вернётся сразу после оплаты.")
 		return
 	}
 
@@ -59,7 +63,8 @@ func (sp *SubPage) serve(w http.ResponseWriter, r *http.Request) {
 	}
 	node, err := sp.db.Nodes.Get(inb.NodeID)
 	if err != nil || node.Host == "" {
-		http.Error(w, "node not configured", http.StatusServiceUnavailable)
+		writeMsgPage(w, http.StatusServiceUnavailable, "Сервер настраивается",
+			"Подписка активна, но сервер ещё не готов. Загляните через несколько минут или напишите продавцу в Telegram.")
 		return
 	}
 
@@ -75,7 +80,7 @@ func (sp *SubPage) serve(w http.ResponseWriter, r *http.Request) {
 	accept := r.Header.Get("Accept")
 	if strings.Contains(accept, "text/html") {
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
-		writeHTML(w, uuid, url, expires)
+		writeHTML(w, sp.publicURL+"/s/"+uuid, url, expires)
 		return
 	}
 	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
@@ -90,7 +95,8 @@ func parseDBTimeStr(s string) (time.Time, error) {
 	return time.ParseInLocation("2006-01-02 15:04:05", s, time.UTC)
 }
 
-func writeHTML(w http.ResponseWriter, uuid, url string, expires time.Time) {	page := `<!doctype html><html lang="ru"><head><meta charset="utf-8">
+func writeHTML(w http.ResponseWriter, subURL, url string, expires time.Time) {
+	page := `<!doctype html><html lang="ru"><head><meta charset="utf-8">
 <title>VPNelka — подписка</title>
 <style>body{font-family:sans-serif;max-width:32rem;margin:3rem auto;padding:0 1rem;color:#222}
 code{background:#f2f2f2;padding:.15rem .4rem;border-radius:.3rem;word-break:break-all}</style></head><body>
@@ -98,8 +104,19 @@ code{background:#f2f2f2;padding:.15rem .4rem;border-radius:.3rem;word-break:brea
 <p>Подписка активна до <b>` + expires.Format("02.01.2006") + `</b>.</p>
 <p>Импортируйте ссылку в приложение (Happ, v2rayNG, Streisand):</p>
 <p><code>` + url + `</code></p>
-<p>Либо добавьте <b>URL подписки</b>:</p>
-<p><code>` + "/s/" + uuid + `</code></p>
+<p>Либо добавьте <b>URL подписки</b> (обновляется автоматически при продлении):</p>
+<p><code>` + subURL + `</code></p>
 </body></html>`
+	_, _ = w.Write([]byte(page))
+}
+
+// writeMsgPage — простая HTML-страница состояния (истекла подписка, нода не готова).
+func writeMsgPage(w http.ResponseWriter, code int, title, text string) {
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.WriteHeader(code)
+	page := `<!doctype html><html lang="ru"><head><meta charset="utf-8">
+<title>VPNelka — ` + title + `</title>
+<style>body{font-family:sans-serif;max-width:32rem;margin:3rem auto;padding:0 1rem;color:#222}</style>
+</head><body><h1>` + title + `</h1><p>` + text + `</p></body></html>`
 	_, _ = w.Write([]byte(page))
 }

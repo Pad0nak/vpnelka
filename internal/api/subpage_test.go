@@ -4,6 +4,7 @@ import (
 	"encoding/base64"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -35,7 +36,7 @@ func TestSubPage(t *testing.T) {
 	}
 	_ = subID
 
-	sp := NewSubPage(db)
+	sp := NewSubPage(db, "https://vpn.example.ru")
 	mux := http.NewServeMux()
 	sp.Register(mux)
 
@@ -62,8 +63,11 @@ func TestSubPage(t *testing.T) {
 	if rec2.Code != 200 || rec2.Body.String() == body {
 		t.Fatalf("html: %d %q", rec2.Code, rec2.Body.String())
 	}
+	if !strings.Contains(rec2.Body.String(), "https://vpn.example.ru/s/aaaa-bbbb") {
+		t.Fatalf("html must contain absolute sub URL: %q", rec2.Body.String())
+	}
 
-	// неактивная подписка → 410
+	// неактивная подписка → 410 с русским текстом
 	if _, err := db.Subs.Create(&store.Subscription{
 		VpnUserID: 1, InboundID: 1, UUID: "dead",
 		Active: false, ExpiresAt: time.Now().Add(24 * time.Hour),
@@ -71,10 +75,11 @@ func TestSubPage(t *testing.T) {
 		t.Fatal(err)
 	}
 	req3 := httptest.NewRequest(http.MethodGet, "/s/dead", nil)
+	req3.Header.Set("Accept", "text/html")
 	rec3 := httptest.NewRecorder()
 	mux.ServeHTTP(rec3, req3)
-	if rec3.Code != http.StatusGone {
-		t.Fatalf("inactive: %d", rec3.Code)
+	if rec3.Code != http.StatusGone || !strings.Contains(rec3.Body.String(), "Продлите") {
+		t.Fatalf("inactive: %d %q", rec3.Code, rec3.Body.String())
 	}
 
 	// неизвестный uuid → 404

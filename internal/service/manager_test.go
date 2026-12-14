@@ -1,6 +1,7 @@
 package service
 
 import (
+	"strings"
 	"context"
 	"testing"
 	"time"
@@ -60,7 +61,7 @@ func setupManager(t *testing.T) (*VpnManager, *fakeNode) {
 	}
 	t.Cleanup(func() { db.Close() })
 
-	nodeID, err := db.Nodes.Create(&store.Node{Name: "n1", APIAddr: "fake:1"})
+	nodeID, err := db.Nodes.Create(&store.Node{Name: "n1", APIAddr: "fake:1", Host: "vpn.example.ru"})
 	if err != nil {
 		t.Fatalf("node: %v", err)
 	}
@@ -69,6 +70,14 @@ func setupManager(t *testing.T) (*VpnManager, *fakeNode) {
 		t.Fatalf("inbound: %v", err)
 	}
 	_ = inID
+	// нода без публичного host + инбаунд на ней (id=2)
+	noHostID, err := db.Nodes.Create(&store.Node{Name: "no-host", APIAddr: "fake:2"})
+	if err != nil {
+		t.Fatalf("node2: %v", err)
+	}
+	if _, err := db.Inbounds.Create(&store.Inbound{NodeID: noHostID, Tag: "vless-2", Port: 443, Protocol: "vless"}); err != nil {
+		t.Fatalf("inbound2: %v", err)
+	}
 	userID, err := db.Users.Create(&store.VpnUser{Note: "u"})
 	if err != nil {
 		t.Fatalf("user: %v", err)
@@ -226,3 +235,14 @@ func TestCollectTrafficSkipsZeroAndErrors(t *testing.T) {
 }
 
 func ptrInt64(v int64) *int64 { return &v }
+
+func TestActivateRefusesNodeWithoutHost(t *testing.T) {
+	m, fn := setupManager(t)
+	_, err := m.Activate(context.Background(), 1, 2, 30, nil)
+	if err == nil || !strings.Contains(err.Error(), "host") {
+		t.Fatalf("want host error, got %v", err)
+	}
+	if len(fn.users) != 0 {
+		t.Fatal("nothing should be pushed")
+	}
+}

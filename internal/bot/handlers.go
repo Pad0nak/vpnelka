@@ -20,7 +20,11 @@ type Handlers struct {
 	log       *slog.Logger
 	yk        *yookassa.Client // nil → оплата ссылками не работает
 	publicURL string           // base URL панели для return_url
+	adminChat int64            // TG-id админа для служебных уведомлений; 0 — выкл
 }
+
+// SetAdminChat включает служебные уведомления админу в Telegram.
+func (h *Handlers) SetAdminChat(chatID int64) { h.adminChat = chatID }
 
 func NewHandlers(db *store.DB, bill *service.Billing, b *Bot, log *slog.Logger, yk *yookassa.Client, publicURL string) *Handlers {
 	return &Handlers{db: db, bill: bill, bot: b, log: log, yk: yk, publicURL: publicURL}
@@ -100,12 +104,31 @@ func (h *Handlers) handleMessage(ctx context.Context, u Update) {
 
 	switch {
 	case text == "/start":
-		h.sendTariffMenu(ctx, chatID, vu.ID)
+		h.sendStart(ctx, chatID, vu.ID)
 	case text == "/my":
 		h.sendMySubs(ctx, chatID, vu.ID)
 	default:
 		h.SendMessageE(ctx, chatID, "Команды: /start — купить VPN, /my — мои подписки", nil)
 	}
+}
+
+// sendStart — приветствие при первом контакте, иначе сразу тарифы.
+func (h *Handlers) sendStart(ctx context.Context, chatID, vpnUserID int64) {
+	hasActive := false
+	if subs, err := h.db.Subs.ListActive(); err == nil {
+		for _, s := range subs {
+			if s.VpnUserID == vpnUserID && s.ExpiresAt.After(time.Now()) {
+				hasActive = true
+				break
+			}
+		}
+	}
+	if !hasActive {
+		h.SendMessageE(ctx, chatID,
+			"Привет! Это VPN, который работает без танцев с настройками: оплата картой, ссылка приходит в этот чат, подключение — в приложении Happ за минуту.\n\n"+
+				"• /start — тарифы и оплата\n• /my — моя подписка\n\nПоддержка — пишите сюда, ответим.", nil)
+	}
+	h.sendTariffMenu(ctx, chatID, vpnUserID)
 }
 
 // HandleUpdateForTest — прямой вызов обработчика (мимо polling-цикла).
@@ -114,7 +137,7 @@ func (h *Handlers) HandleUpdateForTest(ctx context.Context, u Update) { h.handle
 func (h *Handlers) sendTariffMenu(ctx context.Context, chatID, vpnUserID int64) {
 	tariffs, err := h.db.Tariffs.List(true)
 	if err != nil || len(tariffs) == 0 {
-		h.SendMessageE(ctx, chatID, "Тарифы временно недоступны, зайдите позже", nil)
+		h.SendMessageE(ctx, chatID, "Тарифы временно недоступны, приходите позже", nil)
 		return
 	}
 	var rows [][]map[string]string
@@ -125,7 +148,7 @@ func (h *Handlers) sendTariffMenu(ctx context.Context, chatID, vpnUserID int64) 
 		}})
 	}
 	kb := map[string]any{"inline_keyboard": rows}
-	h.SendMessageE(ctx, chatID, "Выберите тариф:", kb)
+	h.SendMessageE(ctx, chatID, "VPN без сложной настройки: выбираете тариф, оплачиваете картой, получаете ссылку — и подключаетесь в приложении Happ за минуту.\n\nВыберите тариф:", kb)
 }
 
 func (h *Handlers) sendMySubs(ctx context.Context, chatID, vpnUserID int64) {
@@ -147,15 +170,31 @@ func (h *Handlers) sendMySubs(ctx context.Context, chatID, vpnUserID int64) {
 	var b strings.Builder
 	for _, s := range mine {
 		days := int(time.Until(s.ExpiresAt).Hours() / 24)
+		if days < 0 {
+			days = 0
+		}
 		fmt.Fprintf(&b, "• Подписка #%d — осталось %d дн. (до %s)\n", s.ID, days, s.ExpiresAt.Format("02.01.2006"))
 	}
-	b.WriteString("\nПродление: /start → выбор тарифа")
-	h.SendMessageE(ctx, chatID, b.String(), nil)
+	kb := map[string]any{"inline_keyboard": [][]map[string]string{
+		{{"text": "Продлить", "callback_data": "renew"}},
+	}}
+	h.SendMessageE(ctx, chatID, strings.TrimRight(b.String(), "\n"), kb)
 }
 
 func (h *Handlers) handleCallback(ctx context.Context, u Update) {
 	cb := u.CallbackQuery
 	_ = h.bot.AnswerCallback(ctx, cb.ID, "")
+
+	// «Продлить» из напоминания об окончании подписки.
+	if cb.Data == "renew" {
+		vu, err := h.db.Users.GetByTelegramID(cb.From.ID)
+		if err != nil {
+			h.SendMessageE(ctx, chatOf(u), "Отправьте /start, чтобы выбрать тариф", nil)
+			return
+		}
+		h.sendTariffMenu(ctx, chatOf(u), vu.ID)
+		return
+	}
 
 	parts := strings.SplitN(cb.Data, ":", 3)
 	if len(parts) != 3 || parts[0] != "buy" {
@@ -225,12 +264,18 @@ func chatOf(u Update) int64 {
 
 // NotifyFulfilled — хук для Billing.OnFulfilled: шлёт юзеру ссылку подписки.
 // Ретраи с паузой: Telegram может мигнуть, а сообщение — единственное с конфигом.
-func (h *Handlers) NotifyFulfilled(vpnUserID, subID int64, _ int) {
+func (h *Handlers) NotifyFulfilled(vpnUserID, subID int64, grantedDays int) {
 	vu, err := h.db.Users.Get(vpnUserID)
 	if err != nil || vu.TelegramID == nil {
 		return // юзер без telegram — молча
 	}
-	msg := h.SubMessage(subID)
+	// Продление определяем по сроку: при продлении к старой дате добавлены дни,
+	// значит остаток больше только что выданного.
+	renewed := false
+	if s, serr := h.db.Subs.Get(subID); serr == nil {
+		renewed = s.ExpiresAt.After(time.Now().AddDate(0, 0, grantedDays).Add(time.Hour))
+	}
+	msg := h.subMessage(subID, renewed)
 	if msg == "" {
 		return
 	}
@@ -247,8 +292,22 @@ func (h *Handlers) NotifyFulfilled(vpnUserID, subID int64, _ int) {
 	h.log.Error("notify user failed after retries", "user", vpnUserID, "sub", subID)
 }
 
+// NotifyGrantFailed — служебное сообщение админу: заказ оплачен, выдача застряла.
+func (h *Handlers) NotifyGrantFailed(orderID, vpnUserID int64, cause error) {
+	if h.adminChat == 0 {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	msg := fmt.Sprintf("⚠️ Заказ #%d оплачен, но подписка не выдана.\nЮзер: %d\nПричина: %v\n\nПроверьте ноду/инбаунд и подтвердите заказ в админке.", orderID, vpnUserID, cause)
+	h.SendMessageE(ctx, h.adminChat, msg, nil)
+}
+
 // SubMessage — текст с подписочной ссылкой для юзера; "" если нечего выдать.
-func (h *Handlers) SubMessage(subID int64) string {
+func (h *Handlers) SubMessage(subID int64) string { return h.subMessage(subID, false) }
+
+// subMessage — текст выдачи; renewed=true → сообщение о продлении.
+func (h *Handlers) subMessage(subID int64, renewed bool) string {
 	s, err := h.db.Subs.Get(subID)
 	if err != nil {
 		return ""
@@ -262,8 +321,13 @@ func (h *Handlers) SubMessage(subID int64) string {
 		return ""
 	}
 	var b strings.Builder
-	fmt.Fprintf(&b, "✅ VPN активен до %s!\n\n", s.ExpiresAt.Format("02.01.2006"))
-	b.WriteString("Импортируйте в приложение (Happ, v2rayNG):\n\n")
+	if renewed {
+		fmt.Fprintf(&b, "✅ Подписка продлена до %s — спасибо!\n\n", s.ExpiresAt.Format("02.01.2006"))
+		b.WriteString("Ссылка и приложение остались прежними, переподключаться не нужно. Если меняете устройство — ссылка ниже.\n\n")
+	} else {
+		fmt.Fprintf(&b, "✅ VPN активен до %s!\n\n", s.ExpiresAt.Format("02.01.2006"))
+		b.WriteString("Импортируйте в приложение (Happ, v2rayNG):\n\n")
+	}
 	fmt.Fprintf(&b, "vless://%s@%s:%d?security=none&encryption=none#%s\n\n",
 		s.UUID, node.Host, inb.Port, node.Name)
 	fmt.Fprintf(&b, "Или URL подписки: %s/s/%s", h.publicURL, s.UUID)
@@ -273,4 +337,39 @@ func (h *Handlers) SubMessage(subID int64) string {
 // rub — копейки → строка рублей.
 func rub(kop int64) string {
 	return fmt.Sprintf("%d.%02d", kop/100, kop%100)
+}
+
+// RefillDue — напоминания юзерам о скором окончании подписки (по разу на подписку).
+// Возвращает число отправленных напоминаний.
+func (h *Handlers) RefillDue(ctx context.Context) (int, error) {
+	subs, err := h.db.Subs.ListExpiringSoon(time.Now(), 72*time.Hour)
+	if err != nil {
+		return 0, err
+	}
+	sent := 0
+	for _, s := range subs {
+		vu, err := h.db.Users.Get(s.VpnUserID)
+		if err != nil || vu.TelegramID == nil {
+			_ = h.db.Subs.MarkExpiryNotified(s.ID, time.Now())
+			continue
+		}
+		days := int(time.Until(s.ExpiresAt).Hours() / 24)
+		if days < 1 {
+			days = 1
+		}
+		msg := fmt.Sprintf("⚠️ Подписка истекает %s — это через %d дн.\nЧтобы не потерять доступ, продлите заранее.",
+			s.ExpiresAt.Format("02.01.2006"), days)
+		kb := map[string]any{"inline_keyboard": [][]map[string]string{
+			{{"text": "Продлить", "callback_data": "renew"}},
+		}}
+		if err := h.bot.SendMessage(ctx, *vu.TelegramID, msg, kb); err != nil {
+			h.log.Warn("expiry notify failed", "sub", s.ID, "err", err)
+			continue // повторим на следующем тике
+		}
+		if err := h.db.Subs.MarkExpiryNotified(s.ID, time.Now()); err != nil {
+			h.log.Warn("mark expiry notified", "sub", s.ID, "err", err)
+		}
+		sent++
+	}
+	return sent, nil
 }
