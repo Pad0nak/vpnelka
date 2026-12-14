@@ -208,6 +208,46 @@ func chatOf(u Update) int64 {
 	return 0
 }
 
+// NotifyFulfilled — хук для Billing.OnFulfilled: шлёт юзеру ссылку подписки.
+func (h *Handlers) NotifyFulfilled(vpnUserID, subID int64, _ int) {
+	vu, err := h.db.Users.Get(vpnUserID)
+	if err != nil || vu.TelegramID == nil {
+		return // юзер без telegram — молча
+	}
+	msg := h.SubMessage(subID)
+	if msg == "" {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err := h.bot.SendMessage(ctx, *vu.TelegramID, msg, nil); err != nil {
+		h.log.Warn("notify user", "user", vpnUserID, "err", err)
+	}
+}
+
+// SubMessage — текст с подписочной ссылкой для юзера; "" если нечего выдать.
+func (h *Handlers) SubMessage(subID int64) string {
+	s, err := h.db.Subs.Get(subID)
+	if err != nil {
+		return ""
+	}
+	inb, err := h.db.Inbounds.Get(s.InboundID)
+	if err != nil {
+		return ""
+	}
+	node, err := h.db.Nodes.Get(inb.NodeID)
+	if err != nil || node.Host == "" {
+		return ""
+	}
+	var b strings.Builder
+	fmt.Fprintf(&b, "✅ VPN активен до %s!\n\n", s.ExpiresAt.Format("02.01.2006"))
+	b.WriteString("Импортируйте в приложение (Happ, v2rayNG):\n\n")
+	fmt.Fprintf(&b, "vless://%s@%s:%d?security=none&encryption=none#%s\n\n",
+		s.UUID, node.Host, inb.Port, node.Name)
+	fmt.Fprintf(&b, "Или URL подписки: %s/s/%s", h.publicURL, s.UUID)
+	return b.String()
+}
+
 // rub — копейки → строка рублей.
 func rub(kop int64) string {
 	return fmt.Sprintf("%d.%02d", kop/100, kop%100)

@@ -171,8 +171,7 @@ func (a *API) createOrder(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusCreated, map[string]int64{"id": id})
 }
 
-func (a *API) getOrder(w http.ResponseWriter, r *http.Request) {
-	id, err := pathID(r)
+func (a *API) getOrder(w http.ResponseWriter, r *http.Request) {	id, err := pathID(r)
 	if err != nil {
 		http.Error(w, "bad id", http.StatusBadRequest)
 		return

@@ -14,6 +14,7 @@ type Node struct {
 	Name    string
 	APIAddr string // host:port gRPC API Xray
 	Remark  string
+	Host    string // публичный адрес для клиентских подключений
 }
 
 type NodeRepo struct{ db *sql.DB }
@@ -21,8 +22,8 @@ type NodeRepo struct{ db *sql.DB }
 func NewNodeRepo(db *sql.DB) *NodeRepo { return &NodeRepo{db: db} }
 
 func (r *NodeRepo) Create(n *Node) (int64, error) {
-	res, err := r.db.Exec(`INSERT INTO nodes(name, api_addr, remark) VALUES (?,?,?)`,
-		n.Name, n.APIAddr, n.Remark)
+	res, err := r.db.Exec(`INSERT INTO nodes(name, api_addr, remark, host) VALUES (?,?,?,?)`,
+		n.Name, n.APIAddr, n.Remark, n.Host)
 	if err != nil {
 		return 0, err
 	}
@@ -30,7 +31,7 @@ func (r *NodeRepo) Create(n *Node) (int64, error) {
 }
 
 func (r *NodeRepo) List() ([]Node, error) {
-	rows, err := r.db.Query(`SELECT id, name, api_addr, remark FROM nodes ORDER BY id`)
+	rows, err := r.db.Query(`SELECT id, name, api_addr, remark, host FROM nodes ORDER BY id`)
 	if err != nil {
 		return nil, err
 	}
@@ -38,7 +39,7 @@ func (r *NodeRepo) List() ([]Node, error) {
 	var out []Node
 	for rows.Next() {
 		var n Node
-		if err := rows.Scan(&n.ID, &n.Name, &n.APIAddr, &n.Remark); err != nil {
+		if err := rows.Scan(&n.ID, &n.Name, &n.APIAddr, &n.Remark, &n.Host); err != nil {
 			return nil, err
 		}
 		out = append(out, n)
@@ -48,8 +49,8 @@ func (r *NodeRepo) List() ([]Node, error) {
 
 func (r *NodeRepo) Get(id int64) (*Node, error) {
 	var n Node
-	err := r.db.QueryRow(`SELECT id, name, api_addr, remark FROM nodes WHERE id=?`, id).
-		Scan(&n.ID, &n.Name, &n.APIAddr, &n.Remark)
+	err := r.db.QueryRow(`SELECT id, name, api_addr, remark, host FROM nodes WHERE id=?`, id).
+		Scan(&n.ID, &n.Name, &n.APIAddr, &n.Remark, &n.Host)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrNotFound
 	}

@@ -14,6 +14,10 @@ type Billing struct {
 	db  *store.DB
 	vpn *VpnManager
 	log *slog.Logger
+
+	// OnFulfilled вызывается после успешной выдачи подписки
+	// (для уведомления пользователя, напр. из бота). nil — без уведомления.
+	OnFulfilled func(vpnUserID, subID int64, grantedDays int)
 }
 
 func NewBilling(db *store.DB, vpn *VpnManager, log *slog.Logger) *Billing {
@@ -79,6 +83,16 @@ func (b *Billing) ConfirmPayment(ctx context.Context, paymentID int64, at time.T
 		return err
 	}
 	b.log.Info("order fulfilled", "order", o.ID, "user", o.VpnUserID, "tariff", o.TariffID)
+	if b.OnFulfilled != nil {
+		if t, terr := b.db.Tariffs.Get(o.TariffID); terr == nil {
+			// ищем свежую активную подписку юзера, чтобы сообщить её ID
+			if inb, gerr := b.db.Inbounds.ListAll(); gerr == nil && len(inb) > 0 {
+				if s, serr := b.db.Subs.GetActiveByUserInbound(o.VpnUserID, inb[0].ID); serr == nil {
+					go b.OnFulfilled(o.VpnUserID, s.ID, t.Days)
+				}
+			}
+		}
+	}
 	return nil
 }
 
