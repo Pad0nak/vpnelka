@@ -121,6 +121,11 @@ func TestAdminAPI(t *testing.T) {
 		t.Fatalf("order for missing user must be 400, got %d", code)
 	}
 
+	// подтверждение несуществующего заказа → 404
+	if code, _ = req(t, c, http.MethodPost, srv.URL+"/api/orders/999/confirm", tok, nil); code != 404 {
+		t.Fatalf("confirm missing order: %d", code)
+	}
+
 	// 404 на несуществующий заказ
 	if code, _ := req(t, c, http.MethodGet, srv.URL+"/api/orders/999", tok, nil); code != 404 {
 		t.Fatalf("missing order: %d", code)

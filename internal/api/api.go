@@ -2,10 +2,13 @@
 package api
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"strconv"
+	"time"
 
 	"github.com/pad0nak/vpnelka/internal/service"
 	"github.com/pad0nak/vpnelka/internal/store"
@@ -32,6 +35,7 @@ func (a *API) Register(mux *http.ServeMux) {
 	mux.Handle("POST /api/inbounds", a.auth(a.createInbound))
 	mux.Handle("GET /api/subscriptions", a.auth(a.listSubs))
 	mux.Handle("POST /api/orders", a.auth(a.createOrder))
+	mux.Handle("POST /api/orders/{id}/confirm", a.auth(a.confirmOrder))
 	mux.Handle("GET /api/orders/{id}", a.auth(a.getOrder))
 }
 
@@ -169,6 +173,33 @@ func (a *API) createOrder(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusCreated, map[string]int64{"id": id})
+}
+
+// confirmOrder — ручное подтверждение оплаты заказа админом
+// (перевод на карту, наличные). Платёж регистрируется как provider=manual.
+func (a *API) confirmOrder(w http.ResponseWriter, r *http.Request) {
+	id, err := pathID(r)
+	if err != nil {
+		http.Error(w, "bad id", http.StatusBadRequest)
+		return
+	}
+	o, err := a.db.Orders.Get(id)
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	payID, err := a.db.Payments.Create(o.ID, "manual", fmt.Sprintf("manual-%d", o.ID))
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
+	defer cancel()
+	if err := a.bill.ConfirmPayment(ctx, payID, time.Now()); err != nil {
+		writeErr(w, err)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
 }
 
 func (a *API) getOrder(w http.ResponseWriter, r *http.Request) {	id, err := pathID(r)
