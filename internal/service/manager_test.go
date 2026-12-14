@@ -335,3 +335,49 @@ func TestExtendOrCreateReusesStoppedSubUUID(t *testing.T) {
 		t.Fatalf("user must be pushed back: %v", fn.users)
 	}
 }
+
+func TestPickInboundLeastLoadedAndSkipsBroken(t *testing.T) {
+	m, _ := setupManager(t)
+	// инбаунд 1 на ноде с host; инбаунд 2 на ноде без host (непригоден)
+	best, err := m.PickInbound()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if best.ID != 1 {
+		t.Fatalf("must pick healthy inbound 1, got %d", best.ID)
+	}
+
+	// нагружаем инбаунд 1 тремя активными подписками → следующий выбор всё равно 1
+	// (единственный пригодный)
+	for i := 0; i < 3; i++ {
+		if _, err := m.Activate(context.Background(), 1, 1, 30, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if b2, err := m.PickInbound(); err != nil || b2.ID != 1 {
+		t.Fatalf("got %v %v", b2, err)
+	}
+}
+
+func TestPickInboundPrefersLighter(t *testing.T) {
+	m, _ := setupManager(t)
+	// делаем ноду 2 пригодной
+	node2, _ := m.nodes.Get(2)
+	node2.Host = "vpn2.example.ru"
+	if err := m.nodes.Update(node2); err != nil {
+		t.Fatal(err)
+	}
+	// нагружаем инбаунд 1
+	for i := 0; i < 2; i++ {
+		if _, err := m.Activate(context.Background(), 1, 1, 30, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	best, err := m.PickInbound()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if best.ID != 2 {
+		t.Fatalf("must prefer empty inbound 2, got %d", best.ID)
+	}
+}

@@ -70,3 +70,16 @@ func (r *NodeRepo) Delete(id int64) error {
 	}
 	return nil
 }
+
+// Update сохраняет изменяемые поля ноды.
+func (r *NodeRepo) Update(n *Node) error {
+	res, err := r.db.Exec(`UPDATE nodes SET name=?, api_addr=?, host=?, remark=? WHERE id=?`,
+		n.Name, n.APIAddr, n.Host, n.Remark, n.ID)
+	if err != nil {
+		return err
+	}
+	if cnt, _ := res.RowsAffected(); cnt == 0 {
+		return ErrNotFound
+	}
+	return nil
+}

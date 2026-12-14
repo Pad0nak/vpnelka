@@ -198,6 +198,43 @@ func (m *VpnManager) ExpiredStop(ctx context.Context) (int, error) {
 	return stopped, nil
 }
 
+// PickInbound выбирает инбаунд для новой подписки: среди пригодных
+// (нода с публичным адресом, transport в порядке) — наименее загруженный
+// по числу активных подписок.
+func (m *VpnManager) PickInbound() (*store.Inbound, error) {
+	inbounds, err := m.inb.ListAll()
+	if err != nil {
+		return nil, err
+	}
+	if len(inbounds) == 0 {
+		return nil, fmt.Errorf("нет настроенных инбаундов")
+	}
+	active, err := m.subs.ListActive()
+	if err != nil {
+		return nil, err
+	}
+	load := make(map[int64]int, len(inbounds))
+	for _, s := range active {
+		load[s.InboundID]++
+	}
+	var best *store.Inbound
+	bestLoad := -1
+	for i := range inbounds {
+		in := &inbounds[i]
+		if err := m.requireNodeHost(in); err != nil {
+			m.log.Warn("pick inbound: skip", "inbound", in.Tag, "err", err)
+			continue
+		}
+		if l := load[in.ID]; best == nil || l < bestLoad {
+			best, bestLoad = in, l
+		}
+	}
+	if best == nil {
+		return nil, fmt.Errorf("нет пригодных инбаундов (проверьте адрес ноды и транспорт)")
+	}
+	return best, nil
+}
+
 // MoveToInbound переносит подписку на другой инбаунд: снимает юзера со старой
 // ноды и раскатывает на новой. UUID сохраняется (ссылка не меняется по uuid,
 // но меняются host/порт/транспорт — клиенту нужен свежий конфиг).

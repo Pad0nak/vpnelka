@@ -113,20 +113,15 @@ func (b *Billing) ConfirmByProvider(ctx context.Context, provider, providerID st
 }
 
 // grantTariff выдаёт товар по тарифу: активирует существующую подписку пользователя
-// на инбаунде по умолчанию или создаёт новую.
-// Пока инбаунд один на инсталляцию — берём первый попавшийся.
-// TODO(M3): выбор инбаунда по нагрузке/региону.
+// или создаёт новую на наименее загруженном пригодном инбаунде.
 func (b *Billing) grantTariff(ctx context.Context, vpnUserID, tariffID int64) error {
 	t, err := b.db.Tariffs.Get(tariffID)
 	if err != nil {
 		return err
 	}
-	inbounds, err := b.db.Inbounds.ListAll()
+	inb, err := b.vpn.PickInbound()
 	if err != nil {
 		return err
 	}
-	if len(inbounds) == 0 {
-		return fmt.Errorf("no inbounds configured")
-	}
-	return b.vpn.ExtendOrCreate(ctx, vpnUserID, inbounds[0].ID, t.Days)
+	return b.vpn.ExtendOrCreate(ctx, vpnUserID, inb.ID, t.Days)
 }
