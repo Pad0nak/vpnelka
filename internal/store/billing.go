@@ -7,7 +7,7 @@ import (
 )
 
 // orderCols — канонический список колонок orders для scanOrder.
-const orderCols = `id, vpn_user_id, tariff_id, status, amount_kop, created_at, paid_at, provider_payment_id, autopay, granted`
+const orderCols = `id, vpn_user_id, tariff_id, status, amount_kop, created_at, paid_at, provider_payment_id, autopay, granted, grant_claimed_at`
 
 // Tariff — тарифный план продажи.
 type Tariff struct {
@@ -97,6 +97,9 @@ type Order struct {
 	ProviderPaymentID string `json:"provider_payment_id"`
 	Autopay           bool   `json:"autopay"`
 	Granted           int    `json:"granted"`
+	// GrantClaimedAt — lease-время текущего claim выдачи: по нему отличаем
+	// застрявший claim (краш процесса) от свежего чужого. НЕ равен paid_at.
+	GrantClaimedAt *time.Time `json:"grant_claimed_at"`
 }
 
 // GrantGranted/GrantGranting/GrantNo — значения orders.granted.
@@ -129,7 +132,7 @@ func (r *OrderRepo) Create(vpnUserID, tariffID int64, amountKop int64) (int64, e
 
 // LastPaidByUser — последний оплаченный заказ юзера (основа для автосписания).
 func (r *OrderRepo) LastPaidByUser(vpnUserID int64) (*Order, error) {
-	return scanOrder(r.db.QueryRow(`SELECT id, vpn_user_id, tariff_id, status, amount_kop, created_at, paid_at, provider_payment_id, autopay, granted
+	return scanOrder(r.db.QueryRow(`SELECT id, vpn_user_id, tariff_id, status, amount_kop, created_at, paid_at, provider_payment_id, autopay, granted, grant_claimed_at
 		FROM orders WHERE vpn_user_id=? AND status=? ORDER BY id DESC LIMIT 1`, vpnUserID, OrderPaid).Scan)
 }
 
@@ -146,7 +149,7 @@ func (r *OrderRepo) Revenue(since time.Time) (totalKop, periodKop int64, err err
 
 // List — все заказы, новые сверху (для админки).
 func (r *OrderRepo) List() ([]Order, error) {
-	rows, err := r.db.Query(`SELECT id, vpn_user_id, tariff_id, status, amount_kop, created_at, paid_at, provider_payment_id, autopay, granted
+	rows, err := r.db.Query(`SELECT id, vpn_user_id, tariff_id, status, amount_kop, created_at, paid_at, provider_payment_id, autopay, granted, grant_claimed_at
 		FROM orders ORDER BY id DESC LIMIT 200`)
 	if err != nil {
 		return nil, err
@@ -168,14 +171,20 @@ func scanOrder(scan func(dest ...any) error) (*Order, error) {
 	var paid sql.NullString
 	var created string
 	var autopay int
+	var claimed sql.NullString
 	if err := scan(&o.ID, &o.VpnUserID, &o.TariffID, &o.Status, &o.AmountKop, &created, &paid,
-		&o.ProviderPaymentID, &autopay, &o.Granted); err != nil {
+		&o.ProviderPaymentID, &autopay, &o.Granted, &claimed); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil, ErrNotFound
 		}
 		return nil, err
 	}
 	o.Autopay = autopay != 0
+	if claimed.Valid && claimed.String != "" {
+		if t, e := time.Parse(time.RFC3339, claimed.String); e == nil {
+			o.GrantClaimedAt = &t
+		}
+	}
 	if e := parseTime(created, &o.CreatedAt); e != nil {
 		return nil, e
 	}
@@ -209,7 +218,7 @@ func parseTime(s string, dst *time.Time) error {
 
 func (r *OrderRepo) Get(id int64) (*Order, error) {
 	return scanOrder(func(dest ...any) error {
-		return r.db.QueryRow(`SELECT id, vpn_user_id, tariff_id, status, amount_kop, created_at, paid_at, provider_payment_id, autopay, granted FROM orders WHERE id=?`, id).
+		return r.db.QueryRow(`SELECT id, vpn_user_id, tariff_id, status, amount_kop, created_at, paid_at, provider_payment_id, autopay, granted, grant_claimed_at FROM orders WHERE id=?`, id).
 			Scan(dest...)
 	})
 }
@@ -248,12 +257,14 @@ func (r *OrderRepo) SetProviderPayment(id int64, providerID string) error {
 // Возвращает true, если claim выигран (двойного продления не будет).
 // ClaimGrant атомарно берёт выдачу подписки по заказу: granted 0 → granting.
 // Заодно перехватывает ЗАСТАРЕВШИЙ claim (granted=-1, оставшийся после сбоя
-// процесса между ClaimGrant и MarkGranted): paid_at старше staleBefore.
-// Свежий чужой claim (paid_at свежее) не трогается — двойного продления нет.
+// процесса между ClaimGrant и MarkGranted): lease grant_claimed_at старше
+// staleBefore. paid_at для этого использовать нельзя (это время оплаты) —
+// свежий чужой claim не перехватывается независимо от возраста заказа.
 func (r *OrderRepo) ClaimGrant(id int64, staleBefore time.Time) (bool, error) {
-	res, err := r.db.Exec(`UPDATE orders SET granted=? WHERE id=?
-		AND (granted=? OR (granted=? AND paid_at < ?))`,
-		GrantGranting, id, GrantNo, GrantGranting,
+	now := time.Now().UTC().Format(time.RFC3339)
+	res, err := r.db.Exec(`UPDATE orders SET granted=?, grant_claimed_at=? WHERE id=?
+		AND (granted=? OR (granted=? AND grant_claimed_at <> '' AND grant_claimed_at < ?))`,
+		GrantGranting, now, id, GrantNo, GrantGranting,
 		staleBefore.UTC().Format(time.RFC3339))
 	if err != nil {
 		return false, err
@@ -297,7 +308,7 @@ func (r *OrderRepo) ListStuckAutopay() ([]Order, error) {
 // повторная выдача после временного сбоя grant).
 func (r *OrderRepo) ListUngranted(olderThan time.Duration, now time.Time) ([]Order, error) {
 	rows, err := r.db.Query(`SELECT `+orderCols+` FROM orders
-		WHERE status=? AND (granted=? OR (granted=? AND paid_at < ?))
+		WHERE status=? AND (granted=? OR (granted=? AND grant_claimed_at <> '' AND grant_claimed_at < ?))
 		AND paid_at < ?`, OrderPaid, GrantNo, GrantGranting,
 		now.Add(-10*time.Minute).UTC().Format(time.RFC3339),
 		now.Add(-5*time.Minute).UTC().Format(time.RFC3339))
