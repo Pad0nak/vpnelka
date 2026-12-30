@@ -258,12 +258,14 @@ func (r *OrderRepo) SetProviderPayment(id int64, providerID string) error {
 // ClaimGrant атомарно берёт выдачу подписки по заказу: granted 0 → granting.
 // Заодно перехватывает ЗАСТАРЕВШИЙ claim (granted=-1, оставшийся после сбоя
 // процесса между ClaimGrant и MarkGranted): lease grant_claimed_at старше
-// staleBefore. paid_at для этого использовать нельзя (это время оплаты) —
-// свежий чужой claim не перехватывается независимо от возраста заказа.
+// staleBefore. Пустой lease (legacy-заказы до миграции 0008) тоже перехватывается
+// — новые claim'ы всегда пишут lease, пустота означает неизвестный возраст.
+// paid_at для этого использовать нельзя (это время оплаты) — свежий чужой
+// claim не перехватывается независимо от возраста заказа.
 func (r *OrderRepo) ClaimGrant(id int64, staleBefore time.Time) (bool, error) {
 	now := time.Now().UTC().Format(time.RFC3339)
 	res, err := r.db.Exec(`UPDATE orders SET granted=?, grant_claimed_at=? WHERE id=?
-		AND (granted=? OR (granted=? AND grant_claimed_at <> '' AND grant_claimed_at < ?))`,
+		AND (granted=? OR (granted=? AND (grant_claimed_at='' OR grant_claimed_at < ?)))`,
 		GrantGranting, now, id, GrantNo, GrantGranting,
 		staleBefore.UTC().Format(time.RFC3339))
 	if err != nil {
@@ -308,7 +310,7 @@ func (r *OrderRepo) ListStuckAutopay() ([]Order, error) {
 // повторная выдача после временного сбоя grant).
 func (r *OrderRepo) ListUngranted(olderThan time.Duration, now time.Time) ([]Order, error) {
 	rows, err := r.db.Query(`SELECT `+orderCols+` FROM orders
-		WHERE status=? AND (granted=? OR (granted=? AND grant_claimed_at <> '' AND grant_claimed_at < ?))
+		WHERE status=? AND (granted=? OR (granted=? AND (grant_claimed_at='' OR grant_claimed_at < ?)))
 		AND paid_at < ?`, OrderPaid, GrantNo, GrantGranting,
 		now.Add(-10*time.Minute).UTC().Format(time.RFC3339),
 		now.Add(-5*time.Minute).UTC().Format(time.RFC3339))

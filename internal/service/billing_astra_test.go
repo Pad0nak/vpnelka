@@ -277,6 +277,58 @@ func TestClaimGrantSingleWinnerOnOldOrder(t *testing.T) {
 	}
 }
 
+// TestLegacyGrantingWithoutLeaseRecovered: заказ застрял в granted=-1 ещё ДО
+// миграции 0008 (grant_claimed_at='') — пустой lease считается stale,
+// reconcile перехватывает и выдаёт (иначе legacy-заказ исчезает навсегда).
+func TestLegacyGrantingWithoutLeaseRecovered(t *testing.T) {
+	b, _, _ := setupBilling(t)
+	ctx := context.Background()
+
+	userID, _ := b.db.Users.Create(&store.VpnUser{Note: "legacy"})
+	orderID, _ := b.CreateOrder(userID, 1)
+	b.db.Payments.Create(orderID, "yookassa", "pay-1")
+	if err := b.ConfirmByProvider(ctx, "yookassa", "pay-1", time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	// legacy-состояние: granting без lease, давно оплачен
+	b.db.Exec(`UPDATE orders SET granted=?, grant_claimed_at='', paid_at=? WHERE id=?`,
+		store.GrantGranting, time.Now().Add(-15*time.Minute).UTC().Format(time.RFC3339), orderID)
+
+	// сначала проверяем: заказ виден ListUngranted
+	stuck, err := b.db.Orders.ListUngranted(0, time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	found := false
+	for _, o := range stuck {
+		if o.ID == orderID {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatal("legacy granting without lease must be visible to ListUngranted")
+	}
+
+	// claim перехватывает пустой lease
+	if won, err := b.db.Orders.ClaimGrant(orderID, time.Now().Add(-10*time.Minute)); err != nil || !won {
+		t.Fatalf("empty lease must be stealable: won=%v err=%v", won, err)
+	}
+	b.db.Exec(`UPDATE orders SET granted=?, grant_claimed_at='' WHERE id=?`, store.GrantGranting, orderID)
+
+	// reconcile доводит до granted=1
+	if err := b.Reconcile(ctx); err != nil {
+		t.Fatal(err)
+	}
+	o, _ := b.db.Orders.Get(orderID)
+	if o.Granted != store.GrantGranted {
+		t.Fatalf("reconcile must recover legacy granting, granted=%d", o.Granted)
+	}
+	subs, _ := b.db.Subs.List()
+	if len(subs) != 1 {
+		t.Fatalf("exactly one grant expected, got %d", len(subs))
+	}
+}
+
 // TestConfirmPaymentGrantRetry: сбой выдачи после MarkSucceeded — повторный
 // confirm доводит заказ (не no-op), двойного продления нет.
 func TestConfirmPaymentGrantRetry(t *testing.T) {
