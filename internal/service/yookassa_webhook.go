@@ -61,7 +61,26 @@ func (h *YooKassaWebhook) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "upstream check failed", http.StatusBadGateway)
 		return
 	}
-	if status != "succeeded" {
+	if status != "succeeded" && status != "canceled" {
+		// промежуточный/неизвестный статус — платежи остаются pending до
+		// повторной доставки или сверки
+		w.WriteHeader(http.StatusOK)
+		return
+	}
+
+	if status == "canceled" {
+		// подтверждённая отмена: закрываем локальные payment/order
+		if err := h.bill.CancelByProvider(ctx, "yookassa", body.Object.ID); err != nil {
+			if errors.Is(err, store.ErrNotFound) {
+				h.log.Info("yookassa webhook: unknown canceled payment, ignoring", "payment", body.Object.ID)
+				w.WriteHeader(http.StatusOK)
+				return
+			}
+			h.log.Error("yookassa webhook: cancel failed", "payment", body.Object.ID, "err", err)
+			http.Error(w, "internal", http.StatusInternalServerError)
+			return
+		}
+		h.log.Info("yookassa webhook: payment canceled", "payment", body.Object.ID)
 		w.WriteHeader(http.StatusOK)
 		return
 	}

@@ -140,10 +140,28 @@ func (m *VpnManager) ExtendOrCreate(ctx context.Context, vpnUserID, inboundID in
 	return err
 }
 
-// extendByID — Extend + повторная раскатка при недоступности ноды не роняет операцию.
+// extendByID продлевает подписку и переустанавливает юзера на ноде.
+// Ошибки валидации/БД (нет подписки/инбаунда, нет host, некорректный reality,
+// сбой Extend) возвращаются вызывающему коду: заказ нельзя считать исполненным.
+// Мягко обрабатывается ТОЛЬКО недоступность node API после записи в БД —
+// раскатку повторит reconcile.
 func (m *VpnManager) extendByID(ctx context.Context, subID int64, days int) error {
-	if err := m.Extend(ctx, subID, days); err != nil {
-		// нода может быть недоступна — подписка в БД уже продлена, раскатку повторит reconcile
+	s, err := m.subs.Get(subID)
+	if err != nil {
+		return err
+	}
+	inb, err := m.inb.Get(s.InboundID)
+	if err != nil {
+		return err
+	}
+	if err := m.requireNodeHost(inb); err != nil {
+		return err
+	}
+	if err := m.subs.Extend(subID, days, time.Now()); err != nil {
+		return err
+	}
+	if err := m.pushUser(ctx, inb, subID, s.UUID); err != nil {
+		// подписка в БД уже продлена, раскатку повторит reconcile
 		m.log.Warn("extend push failed, will retry via reconcile", "sub", subID, "err", err)
 	}
 	return nil

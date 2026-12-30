@@ -188,6 +188,20 @@ func (r *SubscriptionRepo) GetLatestByUserInbound(vpnUserID, inboundID int64) (*
 		WHERE vpn_user_id=? AND inbound_id=? ORDER BY id DESC LIMIT 1`, vpnUserID, inboundID).Scan)
 }
 
+// GetLatestByUser — последняя подписка юзера по всем инбаундам (для продления
+// именно её: UUID и конфиг клиента не должны меняться при автопродлении).
+func (r *SubscriptionRepo) GetLatestByUser(vpnUserID int64) (*Subscription, error) {
+	return scanSub(r.db.QueryRow(`SELECT `+subCols+` FROM subscriptions
+		WHERE vpn_user_id=? ORDER BY id DESC LIMIT 1`, vpnUserID).Scan)
+}
+
+// GetActiveByUser — активная подписка юзера по всем инбаундам (для уведомлений
+// о продлении без перебора инбаундов).
+func (r *SubscriptionRepo) GetActiveByUser(vpnUserID int64) (*Subscription, error) {
+	return scanSub(r.db.QueryRow(`SELECT `+subCols+` FROM subscriptions
+		WHERE vpn_user_id=? AND active=1 ORDER BY id DESC LIMIT 1`, vpnUserID).Scan)
+}
+
 // SetInbound меняет инбаунд подписки.
 func (r *SubscriptionRepo) SetInbound(id, inboundID int64) error {
 	res, err := r.db.Exec(`UPDATE subscriptions SET inbound_id=? WHERE id=?`, inboundID, id)
@@ -316,6 +330,19 @@ func (r *SubscriptionRepo) ListAutopayDue(now time.Time, within time.Duration) (
 func (r *SubscriptionRepo) MarkAutopayAttempt(id int64, at time.Time) error {
 	_, err := r.db.Exec(`UPDATE subscriptions SET autopay_attempt_at=? WHERE id=?`, at.UTC().Format(time.RFC3339), id)
 	return err
+}
+
+// ClaimAutopay атомарно занимает подписку под автосписание: помечает попытку
+// ТОЛЬКО если отметки ещё нет. Возвращает false, если подписку уже взял
+// другой воркер (двойного списания не будет).
+func (r *SubscriptionRepo) ClaimAutopay(id int64, at time.Time) (bool, error) {
+	res, err := r.db.Exec(`UPDATE subscriptions SET autopay_attempt_at=? WHERE id=? AND autopay_attempt_at IS NULL`,
+		at.UTC().Format(time.RFC3339), id)
+	if err != nil {
+		return false, err
+	}
+	n, _ := res.RowsAffected()
+	return n > 0, nil
 }
 
 // ClearAutopayAttempt снимает отметку (после успешного продления).

@@ -96,11 +96,10 @@ func (b *Billing) ConfirmPayment(ctx context.Context, paymentID int64, at time.T
 	b.log.Info("order fulfilled", "order", o.ID, "user", o.VpnUserID, "tariff", o.TariffID)
 	if b.OnFulfilled != nil {
 		if t, terr := b.db.Tariffs.Get(o.TariffID); terr == nil {
-			// ищем свежую активную подписку юзера, чтобы сообщить её ID
-			if inb, gerr := b.db.Inbounds.ListAll(); gerr == nil && len(inb) > 0 {
-				if s, serr := b.db.Subs.GetActiveByUserInbound(o.VpnUserID, inb[0].ID); serr == nil {
-					go b.OnFulfilled(o.VpnUserID, s.ID, t.Days)
-				}
+			// активная подписка юзера по всем инбаундам (без перебора):
+			// продление может попасть не на первый inbound списка
+			if s, serr := b.db.Subs.GetActiveByUser(o.VpnUserID); serr == nil {
+				go b.OnFulfilled(o.VpnUserID, s.ID, t.Days)
 			}
 		}
 	}
@@ -117,18 +116,58 @@ func (b *Billing) ConfirmByProvider(ctx context.Context, provider, providerID st
 	return b.ConfirmPayment(ctx, p.ID, at)
 }
 
-// grantTariff выдаёт товар по тарифу: активирует существующую подписку пользователя
-// или создаёт новую на наименее загруженном пригодном инбаунде.
+// grantTariff выдаёт товар по тарифу. Если у юзера уже есть подписка (на любом
+// инбаунде) — продлеваем ИМЕННО её на её инбаунде: иначе ссылка и конфиг клиента
+// молча сменятся, а исходная подписка продолжит истекать. Наименее загруженный
+// inbound выбирается только для первой подписки юзера.
 func (b *Billing) grantTariff(ctx context.Context, vpnUserID, tariffID int64) error {
 	t, err := b.db.Tariffs.Get(tariffID)
 	if err != nil {
 		return err
+	}
+	if s, serr := b.db.Subs.GetLatestByUser(vpnUserID); serr == nil {
+		return b.vpn.ExtendOrCreate(ctx, vpnUserID, s.InboundID, t.Days)
+	} else if serr != store.ErrNotFound {
+		return serr
 	}
 	inb, err := b.vpn.PickInbound()
 	if err != nil {
 		return err
 	}
 	return b.vpn.ExtendOrCreate(ctx, vpnUserID, inb.ID, t.Days)
+}
+
+// savePaymentRetried сохраняет локальную запись платежа, повторяя при сбое БД:
+// после успешного внешнего списания потерять запись нельзя — по (provider,
+// provider_id) webhook ищет платёж для подтверждения.
+func (b *Billing) savePaymentRetried(orderID int64, provider, providerID string) (int64, error) {
+	var lastErr error
+	for i := 0; i < 3; i++ {
+		id, err := b.db.Payments.Create(orderID, provider, providerID)
+		if err == nil {
+			return id, nil
+		}
+		lastErr = err
+		time.Sleep(time.Duration(i+1) * 500 * time.Millisecond)
+	}
+	return 0, lastErr
+}
+
+// CancelByProvider закрывает локальный платёж и заказ при подтверждённой
+// отмене провайдером (идемпотентно: pending→canceled, повтор — ErrNotFound не даёт).
+func (b *Billing) CancelByProvider(ctx context.Context, provider, providerID string) error {
+	p, err := b.db.Payments.GetByProvider(provider, providerID)
+	if err != nil {
+		return err
+	}
+	if err := b.db.Payments.SetStatus(p.ID, store.PayCanceled); err != nil {
+		return err
+	}
+	// заказ закрываем, только если он ещё pending (не оплачен другим платежом)
+	if o, oerr := b.db.Orders.Get(p.OrderID); oerr == nil && o.Status == store.OrderPending {
+		_ = b.db.Orders.SetStatus(o.ID, store.OrderCanceled)
+	}
+	return nil
 }
 
 // AutopayDue проводит автосписания за подписки, истекающие в пределах within.
@@ -160,13 +199,17 @@ func (b *Billing) AutopayDue(ctx context.Context, within time.Duration) (int, er
 		if err != nil {
 			continue
 		}
-		// отметка ставится до списания — защита от двойного списания
-		if err := b.db.Subs.MarkAutopayAttempt(s.ID, time.Now()); err != nil {
+		// атомарный claim: подписку берёт только один воркер — двойного
+		// списания при параллельных запусках не будет
+		won, err := b.db.Subs.ClaimAutopay(s.ID, time.Now())
+		if err != nil || !won {
 			continue
 		}
 		orderID, err := b.db.Orders.Create(s.VpnUserID, o.TariffID, t.PriceKop)
 		if err != nil {
 			b.log.Warn("autopay: create order", "sub", s.ID, "err", err)
+			// снимаем attempt, иначе подписка никогда не попадёт в ListAutopayDue
+			_ = b.db.Subs.ClearAutopayAttempt(s.ID)
 			continue
 		}
 		payID, err := b.Pay(ctx, fmt.Sprintf("order-%d", orderID), t.PriceKop,
@@ -180,17 +223,20 @@ func (b *Billing) AutopayDue(ctx context.Context, within time.Duration) (int, er
 			}
 			continue
 		}
-		internalPayID, err := b.db.Payments.Create(orderID, "yookassa", payID)
-		if err != nil {
-			b.log.Error("autopay: save payment", "order", orderID, "err", err)
+		// деньги уже списаны у провайдера — локальную запись платёж сохраняем
+		// обязательно: повторяем при сбое БД, иначе webhook не найдёт платёж
+		var internalPayID int64
+		if internalPayID, err = b.savePaymentRetried(orderID, "yookassa", payID); err != nil {
+			// списание есть, локальной записи нет: attempt остаётся (без повторного
+			// списания), заказ pending — сводится webhook'ом от ЮKassa
+			b.log.Error("autopay: save payment failed after charge", "order", orderID, "payment", payID, "err", err)
 			continue
 		}
 		// автосписание проходит сразу (capture=true); статус всё равно перепроверяем
 		if err := b.ConfirmPayment(ctx, internalPayID, time.Now()); err != nil {
+			// деньги списаны: попытку НЕ снимаем (защита от повторного списания),
+			// webhook от ЮKassa или reconcile доведёт проводку
 			b.log.Warn("autopay: confirm failed", "sub", s.ID, "payment", payID, "err", err)
-			if b.OnAutopayFailed != nil {
-				go b.OnAutopayFailed(s.VpnUserID, s.ID, err)
-			}
 			continue
 		}
 		b.log.Info("autopay charged", "sub", s.ID, "order", orderID, "amount", t.PriceKop)
