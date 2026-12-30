@@ -205,6 +205,54 @@ func TestReconcileStuckAutopay(t *testing.T) {
 	}
 }
 
+// TestStaleGrantingRecovered: процесс упал между ClaimGrant и выдачей
+// (granted=-1, paid_at старый) — reconcile должен перехватить claim и
+// довести заказ до granted=1.
+func TestStaleGrantingRecovered(t *testing.T) {
+	b, _, _ := setupBilling(t)
+	ctx := context.Background()
+
+	userID, _ := b.db.Users.Create(&store.VpnUser{Note: "stale"})
+	orderID, _ := b.CreateOrder(userID, 1)
+	b.db.Payments.Create(orderID, "yookassa", "pay-1")
+	if err := b.ConfirmByProvider(ctx, "yookassa", "pay-1", time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	// эмулируем краш после claim: granted=-1, paid_at 15 минут назад
+	b.db.Exec(`UPDATE orders SET granted=?, paid_at=? WHERE id=?`,
+		store.GrantGranting, time.Now().Add(-15*time.Minute).UTC().Format(time.RFC3339), orderID)
+
+	// обычный (свежий) claim не должен перехватить чужой granting:
+	won, err := b.db.Orders.ClaimGrant(orderID, time.Now().Add(-10*time.Minute))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !won {
+		t.Fatal("stale granting (15min) must be stealable")
+	}
+	// снова оставляем granting, но СВЕЖИЙ paid_at — перехвата быть не должно
+	b.db.Exec(`UPDATE orders SET granted=?, paid_at=? WHERE id=?`,
+		store.GrantGranting, time.Now().UTC().Format(time.RFC3339), orderID)
+	if won, err := b.db.Orders.ClaimGrant(orderID, time.Now().Add(-10*time.Minute)); err != nil || won {
+		t.Fatalf("fresh granting must NOT be stealable: won=%v err=%v", won, err)
+	}
+
+	// restore stale state и запускаем reconcile — заказ должен быть выдан
+	b.db.Exec(`UPDATE orders SET granted=?, paid_at=? WHERE id=?`,
+		store.GrantGranting, time.Now().Add(-15*time.Minute).UTC().Format(time.RFC3339), orderID)
+	if err := b.Reconcile(ctx); err != nil {
+		t.Fatal(err)
+	}
+	o, _ := b.db.Orders.Get(orderID)
+	if o.Granted != store.GrantGranted {
+		t.Fatalf("reconcile must recover stale granting, granted=%d", o.Granted)
+	}
+	subs, _ := b.db.Subs.List()
+	if len(subs) != 1 {
+		t.Fatalf("exactly one grant expected, got %d", len(subs))
+	}
+}
+
 // TestConfirmPaymentGrantRetry: сбой выдачи после MarkSucceeded — повторный
 // confirm доводит заказ (не no-op), двойного продления нет.
 func TestConfirmPaymentGrantRetry(t *testing.T) {

@@ -246,9 +246,15 @@ func (r *OrderRepo) SetProviderPayment(id int64, providerID string) error {
 
 // ClaimGrant атомарно берёт выдачу подписки по заказу: granted 0 → granting.
 // Возвращает true, если claim выигран (двойного продления не будет).
-func (r *OrderRepo) ClaimGrant(id int64) (bool, error) {
-	res, err := r.db.Exec(`UPDATE orders SET granted=? WHERE id=? AND granted=?`,
-		GrantGranting, id, GrantNo)
+// ClaimGrant атомарно берёт выдачу подписки по заказу: granted 0 → granting.
+// Заодно перехватывает ЗАСТАРЕВШИЙ claim (granted=-1, оставшийся после сбоя
+// процесса между ClaimGrant и MarkGranted): paid_at старше staleBefore.
+// Свежий чужой claim (paid_at свежее) не трогается — двойного продления нет.
+func (r *OrderRepo) ClaimGrant(id int64, staleBefore time.Time) (bool, error) {
+	res, err := r.db.Exec(`UPDATE orders SET granted=? WHERE id=?
+		AND (granted=? OR (granted=? AND paid_at < ?))`,
+		GrantGranting, id, GrantNo, GrantGranting,
+		staleBefore.UTC().Format(time.RFC3339))
 	if err != nil {
 		return false, err
 	}

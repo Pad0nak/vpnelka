@@ -116,7 +116,9 @@ func (b *Billing) finishOrder(ctx context.Context, orderID int64) error {
 	default:
 		return nil   // failed/canceled — выдача не предполагается
 	}
-	won, err := b.db.Orders.ClaimGrant(orderID)
+	// claim: свободный (granted=0) или застрявший (granted=-1 старше 10 минут
+	// — процесс умер между claim и выдачей). Свежий чужой claim не трогаем.
+	won, err := b.db.Orders.ClaimGrant(orderID, time.Now().Add(-10*time.Minute))
 	if err != nil {
 		return err
 	}
