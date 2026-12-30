@@ -299,7 +299,9 @@ func (r *SubscriptionRepo) ListAutopayDue(now time.Time, within time.Duration) (
 	rows, err := r.db.Query(`SELECT s.id, s.vpn_user_id, s.inbound_id, s.uuid, s.active, s.expires_at,
 			s.traffic_limit_bytes, s.traffic_used_bytes
 		FROM subscriptions s JOIN vpn_users u ON u.id = s.vpn_user_id
-		WHERE s.active=1 AND s.autopay_attempt_at IS NULL
+		WHERE s.active=1 AND (s.autopay_attempt_at IS NULL
+			OR EXISTS (SELECT 1 FROM orders o WHERE o.vpn_user_id = s.vpn_user_id
+				AND o.autopay=1 AND o.status='pending'))
 			AND u.autopay=1 AND COALESCE(u.payment_method_id,'') <> ''
 			AND s.expires_at > ? AND s.expires_at <= ?
 		ORDER BY s.expires_at`, now.UTC().Format(time.RFC3339), now.Add(within).UTC().Format(time.RFC3339))

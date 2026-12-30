@@ -6,6 +6,9 @@ import (
 	"time"
 )
 
+// orderCols — канонический список колонок orders для scanOrder.
+const orderCols = `id, vpn_user_id, tariff_id, status, amount_kop, created_at, paid_at, provider_payment_id, autopay, granted`
+
 // Tariff — тарифный план продажи.
 type Tariff struct {
 	ID       int64  `json:"id"`
@@ -87,7 +90,21 @@ type Order struct {
 	AmountKop int64      `json:"amount_kop"`
 	CreatedAt time.Time  `json:"created_at"`
 	PaidAt    *time.Time `json:"paid_at"`
+	// Autopay — заказ создан автосписанием (возобновляется тем же
+	// idempotency key). ProviderPaymentID — ID платежа у провайдера,
+	// запоминается durably сразу после успешного списания. Granted —
+	// подписка по заказу выдана (0 = нет, -1 = выдаётся, 1 = выдана).
+	ProviderPaymentID string `json:"provider_payment_id"`
+	Autopay           bool   `json:"autopay"`
+	Granted           int    `json:"granted"`
 }
+
+// GrantGranted/GrantGranting/GrantNo — значения orders.granted.
+const (
+	GrantNo       = 0
+	GrantGranting = -1
+	GrantGranted  = 1
+)
 
 const (
 	OrderPending  = "pending"
@@ -112,7 +129,7 @@ func (r *OrderRepo) Create(vpnUserID, tariffID int64, amountKop int64) (int64, e
 
 // LastPaidByUser — последний оплаченный заказ юзера (основа для автосписания).
 func (r *OrderRepo) LastPaidByUser(vpnUserID int64) (*Order, error) {
-	return scanOrder(r.db.QueryRow(`SELECT id, vpn_user_id, tariff_id, status, amount_kop, created_at, paid_at
+	return scanOrder(r.db.QueryRow(`SELECT id, vpn_user_id, tariff_id, status, amount_kop, created_at, paid_at, provider_payment_id, autopay, granted
 		FROM orders WHERE vpn_user_id=? AND status=? ORDER BY id DESC LIMIT 1`, vpnUserID, OrderPaid).Scan)
 }
 
@@ -129,7 +146,7 @@ func (r *OrderRepo) Revenue(since time.Time) (totalKop, periodKop int64, err err
 
 // List — все заказы, новые сверху (для админки).
 func (r *OrderRepo) List() ([]Order, error) {
-	rows, err := r.db.Query(`SELECT id, vpn_user_id, tariff_id, status, amount_kop, created_at, paid_at
+	rows, err := r.db.Query(`SELECT id, vpn_user_id, tariff_id, status, amount_kop, created_at, paid_at, provider_payment_id, autopay, granted
 		FROM orders ORDER BY id DESC LIMIT 200`)
 	if err != nil {
 		return nil, err
@@ -150,12 +167,15 @@ func scanOrder(scan func(dest ...any) error) (*Order, error) {
 	var o Order
 	var paid sql.NullString
 	var created string
-	if err := scan(&o.ID, &o.VpnUserID, &o.TariffID, &o.Status, &o.AmountKop, &created, &paid); err != nil {
+	var autopay int
+	if err := scan(&o.ID, &o.VpnUserID, &o.TariffID, &o.Status, &o.AmountKop, &created, &paid,
+		&o.ProviderPaymentID, &autopay, &o.Granted); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil, ErrNotFound
 		}
 		return nil, err
 	}
+	o.Autopay = autopay != 0
 	if e := parseTime(created, &o.CreatedAt); e != nil {
 		return nil, e
 	}
@@ -189,9 +209,110 @@ func parseTime(s string, dst *time.Time) error {
 
 func (r *OrderRepo) Get(id int64) (*Order, error) {
 	return scanOrder(func(dest ...any) error {
-		return r.db.QueryRow(`SELECT id, vpn_user_id, tariff_id, status, amount_kop, created_at, paid_at FROM orders WHERE id=?`, id).
+		return r.db.QueryRow(`SELECT id, vpn_user_id, tariff_id, status, amount_kop, created_at, paid_at, provider_payment_id, autopay, granted FROM orders WHERE id=?`, id).
 			Scan(dest...)
 	})
+}
+
+// CreateAutopay создаёт pending-заказ автосписания (orders.autopay=1).
+func (r *OrderRepo) CreateAutopay(vpnUserID, tariffID int64, amountKop int64) (int64, error) {
+	res, err := r.db.Exec(`INSERT INTO orders(vpn_user_id, tariff_id, status, amount_kop, created_at, autopay) VALUES (?,?,?,?,?,1)`,
+		vpnUserID, tariffID, OrderPending, amountKop, time.Now().UTC().Format(time.RFC3339))
+	if err != nil {
+		return 0, err
+	}
+	return res.LastInsertId()
+}
+
+// LastPendingAutopay — незавершённый autopay-заказ юзера: возобновляемая
+// попытка списания (повтор с тем же idempotency key безопасен).
+func (r *OrderRepo) LastPendingAutopay(vpnUserID int64) (*Order, error) {
+	return scanOrder(r.db.QueryRow(`SELECT `+orderCols+` FROM orders
+		WHERE vpn_user_id=? AND autopay=1 AND status=? ORDER BY id DESC LIMIT 1`,
+		vpnUserID, OrderPending).Scan)
+}
+
+// SetProviderPayment durably запоминает ID платежа провайдера на заказе.
+func (r *OrderRepo) SetProviderPayment(id int64, providerID string) error {
+	res, err := r.db.Exec(`UPDATE orders SET provider_payment_id=? WHERE id=?`, providerID, id)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+// ClaimGrant атомарно берёт выдачу подписки по заказу: granted 0 → granting.
+// Возвращает true, если claim выигран (двойного продления не будет).
+func (r *OrderRepo) ClaimGrant(id int64) (bool, error) {
+	res, err := r.db.Exec(`UPDATE orders SET granted=? WHERE id=? AND granted=?`,
+		GrantGranting, id, GrantNo)
+	if err != nil {
+		return false, err
+	}
+	n, _ := res.RowsAffected()
+	return n > 0, nil
+}
+
+// ReleaseGrant откатывает claim при ошибке выдачи (заказ снова 0 — retry).
+func (r *OrderRepo) ReleaseGrant(id int64) error {
+	_, err := r.db.Exec(`UPDATE orders SET granted=? WHERE id=? AND granted=?`, GrantNo, id, GrantGranting)
+	return err
+}
+
+// MarkGranted фиксирует успешную выдачу подписки по заказу.
+func (r *OrderRepo) MarkGranted(id int64) error {
+	res, err := r.db.Exec(`UPDATE orders SET granted=? WHERE id=? AND granted=?`, GrantGranted, id, GrantGranting)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+// ListStuckAutopay — autopay-заказы pending, у списания которых уже есть
+// provider_payment_id, но нет локальной записи платежа (сводится reconcile).
+func (r *OrderRepo) ListStuckAutopay() ([]Order, error) {
+	rows, err := r.db.Query(`SELECT `+orderCols+` FROM orders o
+		WHERE o.autopay=1 AND o.status=? AND o.provider_payment_id <> ''
+		AND NOT EXISTS (SELECT 1 FROM payments p WHERE p.order_id=o.id)`, OrderPending)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	return scanOrders(rows)
+}
+
+// ListUngranted — оплаченные заказы без выданной подписки (для reconcile:
+// повторная выдача после временного сбоя grant).
+func (r *OrderRepo) ListUngranted(olderThan time.Duration, now time.Time) ([]Order, error) {
+	rows, err := r.db.Query(`SELECT `+orderCols+` FROM orders
+		WHERE status=? AND (granted=? OR (granted=? AND paid_at < ?))
+		AND paid_at < ?`, OrderPaid, GrantNo, GrantGranting,
+		now.Add(-10*time.Minute).UTC().Format(time.RFC3339),
+		now.Add(-5*time.Minute).UTC().Format(time.RFC3339))
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	return scanOrders(rows)
+}
+
+func scanOrders(rows *sql.Rows) ([]Order, error) {
+	defer rows.Close()
+	var out []Order
+	for rows.Next() {
+		o, err := scanOrder(rows.Scan)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, *o)
+	}
+	return out, rows.Err()
 }
 
 // MarkPaid атомарно переводит pending-заказ в paid (идемпотентно по id).

@@ -2,6 +2,8 @@ package service
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"testing"
 	"time"
 
@@ -53,6 +55,222 @@ func TestGrantTariffExtendsOnOwnInbound(t *testing.T) {
 	}
 	if subs[0].UUID != sub.UUID {
 		t.Fatal("renew must keep UUID")
+	}
+}
+
+// TestAutopayAmbiguousPayResumesSameOrder: неизвестный результат Pay (таймаут)
+// НЕ снимает attempt и НЕ создаёт новый заказ — следующий тик повторяет Pay
+// с тем же ключом идемпотентности (order-<id>), дублирующего списания нет.
+func TestAutopayAmbiguousPayResumesSameOrder(t *testing.T) {
+	b, _, _ := setupBilling(t)
+	ctx := context.Background()
+
+	userID, _ := b.db.Users.Create(&store.VpnUser{Note: "amb"})
+	b.db.Users.SetPaymentMethod(userID, "pm-1", "Visa ••4444")
+	orderID, _ := b.CreateOrder(userID, 1)
+	b.db.Payments.Create(orderID, "yookassa", "pay-1")
+	if err := b.ConfirmByProvider(ctx, "yookassa", "pay-1", time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	sub, _ := b.db.Subs.GetActiveByUser(userID)
+	b.db.Exec(`UPDATE subscriptions SET expires_at=? WHERE id=?`,
+		time.Now().Add(12*time.Hour).UTC().Format(time.RFC3339), sub.ID)
+
+	calls := 0
+	var keys []string
+	b.Pay = func(_ context.Context, key string, kop int64, desc, method string) (string, error) {
+		calls++
+		keys = append(keys, key)
+		if calls == 1 {
+			return "", errors.New("context deadline exceeded")   // неизвестный результат
+		}
+		return "pay-amb-1", nil   // повтор успешен (идемпотентно)
+	}
+
+	n, err := b.AutopayDue(ctx, 24*time.Hour)
+	if err != nil || n != 0 {
+		t.Fatalf("run1: n=%d err=%v", n, err)
+	}
+	if a := autopayAttempt(t, b, sub.ID); !a {
+		t.Fatal("attempt must STAY set on unknown result")
+	}
+	orders, _ := b.db.Orders.List()
+	pending := 0
+	for _, o := range orders {
+		if o.Status == store.OrderPending {
+			pending++
+		}
+	}
+	if pending != 1 {
+		t.Fatalf("must keep exactly 1 pending autopay order, got %d", pending)
+	}
+
+	// второй тик: тот же заказ, тот же ключ идемпотентности
+	if n, err = b.AutopayDue(ctx, 24*time.Hour); err != nil || n != 1 {
+		t.Fatalf("run2: n=%d err=%v", n, err)
+	}
+	if calls != 2 || len(keys) != 2 || keys[0] != keys[1] {
+		t.Fatalf("must retry with SAME idempotency key: keys=%v", keys)
+	}
+	// попытка снята, заказ оплачен и выдан
+	if a := autopayAttempt(t, b, sub.ID); a {
+		t.Fatal("attempt must be cleared after successful resume")
+	}
+	for _, o := range orders2(t, b, userID) {
+		if o.Status == store.OrderPending {
+			t.Fatal("no pending orders must remain")
+		}
+	}
+	if o, _ := b.db.Orders.Get(keys2orderID(t, b, keys[0])); o.Granted != store.GrantGranted {
+		t.Fatalf("order must be granted, granted=%d", o.Granted)
+	}
+}
+
+func orders2(t *testing.T, b *Billing, userID int64) []store.Order {
+	t.Helper()
+	all, _ := b.db.Orders.List()
+	var out []store.Order
+	for _, o := range all {
+		if o.VpnUserID == userID {
+			out = append(out, o)
+		}
+	}
+	return out
+}
+
+func keys2orderID(t *testing.T, b *Billing, key string) int64 {
+	t.Helper()
+	var id int64
+	if _, err := fmt.Sscanf(key, "order-%d", &id); err != nil {
+		t.Fatal(err)
+	}
+	return id
+}
+
+// TestReconcileStuckAutopay: списание прошло, локальной записи платежа нет
+// (сбой БД после списания) — reconcile восстанавливает проводку.
+func TestReconcileStuckAutopay(t *testing.T) {
+	b, _, _ := setupBilling(t)
+	ctx := context.Background()
+
+	userID, _ := b.db.Users.Create(&store.VpnUser{Note: "stuck"})
+	b.db.Users.SetPaymentMethod(userID, "pm-1", "Visa ••4444")
+	orderID, _ := b.CreateOrder(userID, 1)
+	b.db.Payments.Create(orderID, "yookassa", "pay-1")
+	if err := b.ConfirmByProvider(ctx, "yookassa", "pay-1", time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	sub, _ := b.db.Subs.GetActiveByUser(userID)
+	b.db.Exec(`UPDATE subscriptions SET expires_at=? WHERE id=?`,
+		time.Now().Add(12*time.Hour).UTC().Format(time.RFC3339), sub.ID)
+
+	// первый тик: Pay «успешен», но запись платежа падает (hook подменяет
+	// savePaymentRetried целиком — 1 вызов на тик)
+	b.Pay = func(_ context.Context, key string, kop int64, desc, method string) (string, error) {
+		return "pay-stuck-1", nil
+	}
+	saved := 0
+	b.savePaymentFn = func(orderID int64, provider, providerID string) (int64, error) {
+		saved++
+		if saved <= 1 {
+			return 0, errors.New("db locked")
+		}
+		// БД «восстановилась»: прямая запись как в боевой реализации
+		return b.db.Payments.Create(orderID, provider, providerID)
+	}
+	// первый прогон: 3 ретрая падают → provider_payment_id должен остаться на заказе
+	if n, err := b.AutopayDue(ctx, 24*time.Hour); err != nil || n != 0 {
+		t.Fatalf("run1: n=%d err=%v", n, err)
+	}
+	o, err := b.db.Orders.Get(orderID+1)   // autopay-заказ
+	if err != nil || o.ProviderPaymentID != "pay-stuck-1" {
+		t.Fatalf("provider payment id must be stored on order: %+v err=%v", o, err)
+	}
+
+	// следующий тик: БД доступна — возобновляем тот же заказ без нового списания
+	charged := 0
+	b.Pay = func(_ context.Context, key string, kop int64, desc, method string) (string, error) {
+		charged++
+		return "pay-stuck-2", nil
+	}
+	if n, err := b.AutopayDue(ctx, 24*time.Hour); err != nil || n != 1 {
+		t.Fatalf("run2: n=%d err=%v", n, err)
+	}
+	if charged != 0 {
+		t.Fatalf("resume must NOT re-charge (provider id known), charged=%d", charged)
+	}
+	// и прямой reconcile тоже работает: stuck-заказ доведён
+	if err := b.Reconcile(ctx); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestConfirmPaymentGrantRetry: сбой выдачи после MarkSucceeded — повторный
+// confirm доводит заказ (не no-op), двойного продления нет.
+func TestConfirmPaymentGrantRetry(t *testing.T) {
+	b, _, _ := setupBilling(t)
+	ctx := context.Background()
+
+	userID, _ := b.db.Users.Create(&store.VpnUser{Note: "gr"})
+	orderID, _ := b.CreateOrder(userID, 1)
+	b.db.Payments.Create(orderID, "yookassa", "pay-1")
+
+	// ломаем выдачу: нода недоступна так, что extendByID вернёт ошибку
+	// (узел без host → requireNodeHost fail)
+	b.db.Exec(`UPDATE nodes SET host='' WHERE id=1`)
+	if err := b.ConfirmByProvider(ctx, "yookassa", "pay-1", time.Now()); err == nil {
+		t.Fatal("first confirm must fail on grant error")
+	}
+	o, _ := b.db.Orders.Get(orderID)
+	if o.Status != store.OrderPaid || o.Granted != store.GrantNo {
+		t.Fatalf("order paid but not granted: status=%q granted=%d", o.Status, o.Granted)
+	}
+	// чиним конфигурацию узла — повторный confirm доводит
+	b.db.Exec(`UPDATE nodes SET host='vpn.example.ru' WHERE id=1`)
+	if err := b.ConfirmByProvider(ctx, "yookassa", "pay-1", time.Now()); err != nil {
+		t.Fatalf("retry confirm: %v", err)
+	}
+	o, _ = b.db.Orders.Get(orderID)
+	if o.Granted != store.GrantGranted {
+		t.Fatalf("retry must grant, granted=%d", o.Granted)
+	}
+	// подписка выдана ровно один раз
+	subs, _ := b.db.Subs.List()
+	if len(subs) != 1 {
+		t.Fatalf("exactly one subscription expected, got %d", len(subs))
+	}
+	// третий вызов — no-op без двойного продления
+	if err := b.ConfirmByProvider(ctx, "yookassa", "pay-1", time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	subs, _ = b.db.Subs.List()
+	if len(subs) != 1 {
+		t.Fatalf("third confirm must be no-op, subs=%d", len(subs))
+	}
+}
+
+// TestReconcileUngrantedOrders: оплаченный заказ без выдачи добирается reconcile.
+func TestReconcileUngrantedOrders(t *testing.T) {
+	b, _, _ := setupBilling(t)
+	ctx := context.Background()
+
+	userID, _ := b.db.Users.Create(&store.VpnUser{Note: "rec"})
+	orderID, _ := b.CreateOrder(userID, 1)
+	b.db.Payments.Create(orderID, "yookassa", "pay-1")
+
+	b.db.Exec(`UPDATE nodes SET host='' WHERE id=1`)
+	if err := b.ConfirmByProvider(ctx, "yookassa", "pay-1", time.Now()); err == nil {
+		t.Fatal("confirm must fail on grant error")
+	}
+	b.db.Exec(`UPDATE nodes SET host='vpn.example.ru' WHERE id=1`)
+	b.db.Exec(`UPDATE orders SET paid_at=? WHERE id=?`,
+		time.Now().Add(-10*time.Minute).UTC().Format(time.RFC3339), orderID)
+	if err := b.Reconcile(ctx); err != nil {
+		t.Fatal(err)
+	}
+	o, _ := b.db.Orders.Get(orderID)
+	if o.Granted != store.GrantGranted {
+		t.Fatalf("reconcile must grant, granted=%d", o.Granted)
 	}
 }
 

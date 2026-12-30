@@ -2,11 +2,13 @@ package service
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"time"
 
 	"github.com/pad0nak/vpnelka/internal/store"
+	"github.com/pad0nak/vpnelka/internal/yookassa"
 )
 
 // Billing — приём платежей и превращение их в подписки.
@@ -26,6 +28,8 @@ type Billing struct {
 	Pay func(ctx context.Context, idempotenceKey string, amountKop int64, description, paymentMethodID string) (string, error)
 	// OnAutopayFailed — автосписание не удалось (юзеру/админу).
 	OnAutopayFailed func(vpnUserID, subID int64, cause error)
+	// savePaymentFn — необязательная подмена сохранения платежа (тесты).
+	savePaymentFn func(orderID int64, provider, providerID string) (int64, error)
 }
 
 func NewBilling(db *store.DB, vpn *VpnManager, log *slog.Logger) *Billing {
@@ -46,12 +50,13 @@ func (b *Billing) CreateOrder(vpnUserID, tariffID int64) (int64, error) {
 }
 
 // ConfirmPayment проводит платёж к успеху и активирует подписку.
-// Идемпотентно: повторный вызов для того же платежа ничего не меняет.
+// Идемпотентно И повторяемо: если платёж уже succeeded, но заказ не доведён
+// до выданной подписки, проводка продолжается (а не no-op).
 //
 // Порядок гарантий:
 //  1. payments.status pending→succeeded (атомарно, winner забирает подтверждение)
-//  2. winner: orders pending→paid (атомарно)
-//  3. winner: активация/продление подписки
+//  2. winner или повторный вызов: orders pending→paid (атомарно)
+//  3. claim granted 0→granting (атомарно) → выдача подписки → granted=1
 func (b *Billing) ConfirmPayment(ctx context.Context, paymentID int64, at time.Time) error {
 	payments := b.db.Payments
 	p, err := payments.Get(paymentID)
@@ -64,8 +69,8 @@ func (b *Billing) ConfirmPayment(ctx context.Context, paymentID int64, at time.T
 		return err
 	}
 	if !first {
-		b.log.Info("payment already confirmed", "payment", p.ID)
-		return nil
+		// платёж уже подтверждён: проводка могла не дойти до выдачи — дотягиваем
+		return b.finishOrder(ctx, p.OrderID)
 	}
 
 	// Мы — winner подтверждения: проводим заказ и выдаём подписку.
@@ -84,16 +89,52 @@ func (b *Billing) ConfirmPayment(ctx context.Context, paymentID int64, at time.T
 		b.log.Warn("order already paid, duplicate payment?", "order", o.ID, "payment", p.ID)
 		return nil
 	}
+	return b.finishOrder(ctx, o.ID)
+}
 
+// finishOrder — выдача подписки по оплаченному заказу, повторяемая.
+// Атомарный claim granted 0→granting исключает двойное продление при
+// параллельных вызовах (повторный webhook, reconcile). Ошибка выдачи
+// откатывает claim — заказ останется «paid, не выдан» для reconcile.
+func (b *Billing) finishOrder(ctx context.Context, orderID int64) error {
+	o, err := b.db.Orders.Get(orderID)
+	if err != nil {
+		return err
+	}
+	switch o.Status {
+	case store.OrderPending:
+		// платёж succeeded, заказ ещё не проведён (сбой после MarkSucceeded)
+		won, err := b.db.Orders.MarkPaid(orderID, time.Now())
+		if err != nil {
+			return err
+		}
+		if !won {
+			return nil   // конкурент уже проводит
+		}
+	case store.OrderPaid:
+		// ок: выдаём/доигрываем выдачу
+	default:
+		return nil   // failed/canceled — выдача не предполагается
+	}
+	won, err := b.db.Orders.ClaimGrant(orderID)
+	if err != nil {
+		return err
+	}
+	if !won {
+		return nil   // выдача уже идёт или завершена
+	}
 	if err := b.grantTariff(ctx, o.VpnUserID, o.TariffID); err != nil {
-		// Заказ оплачен, но подписка не выдана — чинится ручным reconcile.
-		b.log.Error("order paid but grant failed", "order", o.ID, "err", err)
+		_ = b.db.Orders.ReleaseGrant(orderID)
+		b.log.Error("order paid but grant failed", "order", orderID, "err", err)
 		if b.OnGrantFailed != nil {
-			go b.OnGrantFailed(o.ID, o.VpnUserID, err)
+			go b.OnGrantFailed(orderID, o.VpnUserID, err)
 		}
 		return err
 	}
-	b.log.Info("order fulfilled", "order", o.ID, "user", o.VpnUserID, "tariff", o.TariffID)
+	if err := b.db.Orders.MarkGranted(orderID); err != nil {
+		return err
+	}
+	b.log.Info("order fulfilled", "order", orderID, "user", o.VpnUserID, "tariff", o.TariffID)
 	if b.OnFulfilled != nil {
 		if t, terr := b.db.Tariffs.Get(o.TariffID); terr == nil {
 			// активная подписка юзера по всем инбаундам (без перебора):
@@ -101,6 +142,39 @@ func (b *Billing) ConfirmPayment(ctx context.Context, paymentID int64, at time.T
 			if s, serr := b.db.Subs.GetActiveByUser(o.VpnUserID); serr == nil {
 				go b.OnFulfilled(o.VpnUserID, s.ID, t.Days)
 			}
+		}
+	}
+	return nil
+}
+
+// Reconcile — периодическая сверка биллинга: доводит до конца заказы,
+// застрявшие из-за временных сбоев между внешним списанием и локальной записью.
+func (b *Billing) Reconcile(ctx context.Context) error {
+	// 1) autopay-заказы: списание у провайдера есть (provider_payment_id),
+	// локальной записи платежа нет — заводим и подтверждаем
+	stuck, err := b.db.Orders.ListStuckAutopay()
+	if err != nil {
+		return err
+	}
+	for _, o := range stuck {
+		if _, err := b.savePaymentRetried(o.ID, "yookassa", o.ProviderPaymentID); err != nil {
+			b.log.Error("reconcile: save payment", "order", o.ID, "err", err)
+			continue
+		}
+		if err := b.ConfirmByProvider(ctx, "yookassa", o.ProviderPaymentID, time.Now()); err != nil {
+			b.log.Warn("reconcile: confirm", "order", o.ID, "err", err)
+			continue
+		}
+		b.log.Info("reconcile: stuck autopay order finished", "order", o.ID)
+	}
+	// 2) оплаченные заказы без выданной подписки — повторяем выдачу
+	ungranted, err := b.db.Orders.ListUngranted(0, time.Now())
+	if err != nil {
+		return err
+	}
+	for _, o := range ungranted {
+		if err := b.finishOrder(ctx, o.ID); err != nil {
+			b.log.Warn("reconcile: grant retry failed", "order", o.ID, "err", err)
 		}
 	}
 	return nil
@@ -141,6 +215,9 @@ func (b *Billing) grantTariff(ctx context.Context, vpnUserID, tariffID int64) er
 // после успешного внешнего списания потерять запись нельзя — по (provider,
 // provider_id) webhook ищет платёж для подтверждения.
 func (b *Billing) savePaymentRetried(orderID int64, provider, providerID string) (int64, error) {
+	if b.savePaymentFn != nil {
+		return b.savePaymentFn(orderID, provider, providerID)
+	}
 	var lastErr error
 	for i := 0; i < 3; i++ {
 		id, err := b.db.Payments.Create(orderID, provider, providerID)
@@ -171,8 +248,10 @@ func (b *Billing) CancelByProvider(ctx context.Context, provider, providerID str
 }
 
 // AutopayDue проводит автосписания за подписки, истекающие в пределах within.
-// Успешное списание продлевает подписку; неуспех снимает отметку попытки,
-// чтобы повторить на следующем тике, и уведомляет.
+// Успешное списание продлевает подписку. Ошибки делятся на подтверждённый
+// отказ (4xx) и неизвестный результат (сеть/5xx/429): при неизвестном
+// результате попытка и pending-заказ сохраняются, следующий тик повторяет
+// Pay с тем же idempotency key (order-<id>) — ЮKassa вернёт тот же платёж.
 // Возвращает число успешных списаний.
 func (b *Billing) AutopayDue(ctx context.Context, within time.Duration) (int, error) {
 	if b.Pay == nil {
@@ -199,50 +278,103 @@ func (b *Billing) AutopayDue(ctx context.Context, within time.Duration) (int, er
 		if err != nil {
 			continue
 		}
-		// атомарный claim: подписку берёт только один воркер — двойного
-		// списания при параллельных запусках не будет
-		won, err := b.db.Subs.ClaimAutopay(s.ID, time.Now())
-		if err != nil || !won {
-			continue
-		}
-		orderID, err := b.db.Orders.Create(s.VpnUserID, o.TariffID, t.PriceKop)
-		if err != nil {
-			b.log.Warn("autopay: create order", "sub", s.ID, "err", err)
-			// снимаем attempt, иначе подписка никогда не попадёт в ListAutopayDue
-			_ = b.db.Subs.ClearAutopayAttempt(s.ID)
+		// возобновляемая попытка: если у юзера уже есть pending autopay-заказ
+		// (неизвестный результат прошлого тика), повторяем ЕГО — attempt уже
+		// стоит, claim не нужен; ключ идемпотентности тот же, новое списание
+		// не создастся
+		var orderID int64
+		jo, jerr := b.db.Orders.LastPendingAutopay(s.VpnUserID)
+			switch {
+		case jerr == nil:
+			orderID = jo.ID
+			if jo.ProviderPaymentID != "" {
+				// списание уже прошло: локальной записи нет — заводим и подтверждаем
+				if err := b.finishChargedOrder(ctx, orderID, jo.ProviderPaymentID); err != nil {
+					b.log.Warn("autopay: resume charged order", "order", orderID, "err", err)
+					continue
+				}
+				done++
+				continue
+			}
+		case errors.Is(jerr, store.ErrNotFound):
+			// атомарный claim: подписку берёт только один воркер — двойного
+			// списания при параллельных запусках не будет
+			won, cerr := b.db.Subs.ClaimAutopay(s.ID, time.Now())
+			if cerr != nil || !won {
+				continue
+			}
+			orderID, err = b.db.Orders.CreateAutopay(s.VpnUserID, o.TariffID, t.PriceKop)
+			if err != nil {
+				b.log.Warn("autopay: create order", "sub", s.ID, "err", err)
+				// снимаем attempt, иначе подписка никогда не попадёт в ListAutopayDue
+				_ = b.db.Subs.ClearAutopayAttempt(s.ID)
+				continue
+			}
+		default:
 			continue
 		}
 		payID, err := b.Pay(ctx, fmt.Sprintf("order-%d", orderID), t.PriceKop,
 			fmt.Sprintf("VPNelka — автопродление заказа #%d", orderID), vu.PaymentMethodID)
 		if err != nil {
-			b.log.Warn("autopay: charge failed", "sub", s.ID, "err", err)
-			_ = b.db.Subs.ClearAutopayAttempt(s.ID)
-			_ = b.db.Orders.SetStatus(orderID, store.OrderFailed)
-			if b.OnAutopayFailed != nil {
-				go b.OnAutopayFailed(s.VpnUserID, s.ID, err)
+			if payDefinitive(err) {
+				b.log.Warn("autopay: charge refused", "sub", s.ID, "err", err)
+				_ = b.db.Subs.ClearAutopayAttempt(s.ID)
+				_ = b.db.Orders.SetStatus(orderID, store.OrderFailed)
+				if b.OnAutopayFailed != nil {
+					go b.OnAutopayFailed(s.VpnUserID, s.ID, err)
+				}
+			} else {
+				// неизвестный результат (сеть/таймаут/5xx): attempt и pending-заказ
+				// остаются — следующий тик повторит Pay с тем же ключом идемпотентности
+				b.log.Warn("autopay: charge result unknown, will resume", "sub", s.ID, "order", orderID, "err", err)
 			}
 			continue
 		}
-		// деньги уже списаны у провайдера — локальную запись платёж сохраняем
-		// обязательно: повторяем при сбое БД, иначе webhook не найдёт платёж
-		var internalPayID int64
-		if internalPayID, err = b.savePaymentRetried(orderID, "yookassa", payID); err != nil {
-			// списание есть, локальной записи нет: attempt остаётся (без повторного
-			// списания), заказ pending — сводится webhook'ом от ЮKassa
-			b.log.Error("autopay: save payment failed after charge", "order", orderID, "payment", payID, "err", err)
-			continue
+		// деньги списаны: durably запоминаем ID платежа провайдера на заказе —
+		// даже при полном сбое локальной записи reconcile его восстановит
+		if err := b.db.Orders.SetProviderPayment(orderID, payID); err != nil {
+			b.log.Error("autopay: remember provider payment", "order", orderID, "payment", payID, "err", err)
 		}
-		// автосписание проходит сразу (capture=true); статус всё равно перепроверяем
-		if err := b.ConfirmPayment(ctx, internalPayID, time.Now()); err != nil {
-			// деньги списаны: попытку НЕ снимаем (защита от повторного списания),
-			// webhook от ЮKassa или reconcile доведёт проводку
-			b.log.Warn("autopay: confirm failed", "sub", s.ID, "payment", payID, "err", err)
+		if err := b.finishChargedOrder(ctx, orderID, payID); err != nil {
+			b.log.Warn("autopay: finish charged order", "order", orderID, "payment", payID, "err", err)
 			continue
 		}
 		b.log.Info("autopay charged", "sub", s.ID, "order", orderID, "amount", t.PriceKop)
 		done++
 	}
 	return done, nil
+}
+
+// finishChargedOrder — заводит локальную запись платежа (с ретраями) и
+// подтверждает заказ. Ошибки не критичны: reconcile добьёт по
+// provider_payment_id.
+func (b *Billing) finishChargedOrder(ctx context.Context, orderID int64, providerPayID string) error {
+	internalPayID, err := b.savePaymentRetried(orderID, "yookassa", providerPayID)
+	if err != nil {
+		// списание есть, локальной записи нет: reconcile восстановит по
+		// provider_payment_id, записанному на заказе
+		b.log.Error("autopay: save payment failed after charge", "order", orderID, "payment", providerPayID, "err", err)
+		return err
+	}
+	// автосписание проходит сразу (capture=true); статус всё равно перепроверяем
+	if err := b.ConfirmPayment(ctx, internalPayID, time.Now()); err != nil {
+		// деньги списаны: попытку НЕ снимаем (защита от повторного списания),
+		// webhook от ЮKassa или reconcile доведёт проводку
+		b.log.Warn("autopay: confirm failed", "order", orderID, "payment", providerPayID, "err", err)
+		return err
+	}
+	return nil
+}
+
+// payDefinitive — подтверждённый ли отказ провайдера: только клиентские 4xx.
+// Транспортные ошибки и 5xx/429 означают НЕИЗВЕСТНЫЙ результат (списание
+// могло пройти).
+func payDefinitive(err error) bool {
+	var he *yookassa.HTTPError
+	if errors.As(err, &he) {
+		return he.Status >= 400 && he.Status < 500 && he.Status != 429
+	}
+	return false   // transport error / 5xx / 429 / неизвестная ошибка
 }
 
 // SaveUserPaymentMethod запоминает сохранённый способ оплаты из платежа.

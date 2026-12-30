@@ -4,11 +4,12 @@ import (
 	"context"
 	"database/sql"
 	"errors"
-	"fmt"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/pad0nak/vpnelka/internal/store"
+	"github.com/pad0nak/vpnelka/internal/yookassa"
 )
 
 func setupBilling(t *testing.T) (*Billing, *VpnManager, *fakeNode) {
@@ -219,10 +220,10 @@ func TestAutopaySkipsNoMethodAndFailedCharge(t *testing.T) {
 	sub2, _ := b.db.Subs.GetActiveByUserInbound(u2, 1)
 	b.db.Exec(`UPDATE subscriptions SET expires_at=? WHERE id=?`, time.Now().Add(12*time.Hour).UTC().Format(time.RFC3339), sub2.ID)
 
-	var failed int64
-	b.OnAutopayFailed = func(vpnUserID, subID int64, cause error) { failed++ }
+	var failed atomic.Int64
+	b.OnAutopayFailed = func(vpnUserID, subID int64, cause error) { failed.Add(1) }
 	b.Pay = func(_ context.Context, key string, kop int64, desc, method string) (string, error) {
-		return "", fmt.Errorf("insufficient funds")
+		return "", &yookassa.HTTPError{Method: "POST", Path: "/payments", Status: 400, Body: "insufficient funds"}
 	}
 
 	n, err := b.AutopayDue(ctx, 24*time.Hour)
@@ -231,11 +232,11 @@ func TestAutopaySkipsNoMethodAndFailedCharge(t *testing.T) {
 	}
 	// уведомление асинхронное
 	deadline := time.Now().Add(time.Second)
-	for time.Now().Before(deadline) && failed == 0 {
+	for time.Now().Before(deadline) && failed.Load() == 0 {
 		time.Sleep(10 * time.Millisecond)
 	}
-	if failed != 1 {
-		t.Fatalf("OnAutopayFailed must fire once, got %d", failed)
+	if failed.Load() != 1 {
+		t.Fatalf("OnAutopayFailed must fire once, got %d", failed.Load())
 	}
 	// у упавшей попытка снята → следующий тик повторит
 	if a := autopayAttempt(t, b, sub2.ID); a {

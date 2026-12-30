@@ -150,17 +150,30 @@ func (c *Client) do(ctx context.Context, method, path, idemKey string, body any,
 	}
 	resp, err := c.http.Do(req)
 	if err != nil {
-		return err
+		return err   // транспортная ошибка: результат вызова НЕИЗВЕСТЕН
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode/100 != 2 {
 		b, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
-		return fmt.Errorf("yookassa %s %s: %d %s", method, path, resp.StatusCode, b)
+		return &HTTPError{Method: method, Path: path, Status: resp.StatusCode, Body: string(b)}
 	}
 	if out != nil {
 		return json.NewDecoder(resp.Body).Decode(out)
 	}
 	return nil
+}
+
+// HTTPError — ошибка HTTP-ответа ЮKassa: код статуса позволяет отличить
+// подтверждённый отказ (4xx) от неизвестного результата (5xx, 429).
+type HTTPError struct {
+	Method string
+	Path   string
+	Status int
+	Body   string
+}
+
+func (e *HTTPError) Error() string {
+	return fmt.Sprintf("yookassa %s %s: %d %s", e.Method, e.Path, e.Status, e.Body)
 }
 
 // amountJSON — копейки → {"value":"200.00","currency":"RUB"}.
